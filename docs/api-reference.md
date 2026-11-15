@@ -1,8 +1,8 @@
-# PG SplitJSON 0.3.0 API reference
+# PG SplitJSON 0.4.0 API reference
 
 **English** | [简体中文](api-reference.zh-CN.md) · [Documentation](README.md)
 
-These are the business APIs of **PostgreSQL Split JSON Storage Extension (PG SplitJSON) 0.3.0**. Install `pg_splitjson`; use the `splitjson` schema. Signatures follow [the installation SQL](../sql/pg_splitjson--0.3.0.sql).
+These are the business APIs of **PostgreSQL Split JSON Storage Extension (PG SplitJSON) 0.4.0**. Install `pg_splitjson`; use the `splitjson` schema. Signatures follow [the installation SQL](../sql/pg_splitjson--0.4.0.sql).
 
 ## Shared conventions
 
@@ -208,8 +208,7 @@ SELECT splitjson.migrate_table('public.api_source', 'public.api_copy',
 SELECT * FROM public.api_copy;
 SELECT * FROM public.api_source; -- Source unchanged.
 
-GRANT USAGE ON SCHEMA public, splitjson TO app_role;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.api_events TO app_role;
+SELECT splitjson.grant_access('public.api_events','app_role','write');
 
 -- Cleanup after reviewing the results.
 SELECT splitjson.drop_table('public.api_copy');
@@ -275,3 +274,30 @@ These are available for inspection and format experiments, not application short
 | `splitjson.column_type(text)` | text; normalize a SQL type declaration, including typmod; reject pseudo types |
 
 These C functions are STRICT: a SQL NULL argument produces SQL NULL without calling the function. This differs from the business APIs' explicit SQL NULL rejection. Never use `template` as a complete document or update private cold/hot columns independently.
+
+## 0.4.0 APIs
+
+[Frozen signatures, profiles, permissions and resource limits](release-contract-040.md). Each new public management API is installer-only. `grant_access(...,'read')` adds the two session-counter APIs; `grant_access(...,'write')` also adds `update_rows` and `explain_update`. Existing roles need an explicit grant refresh after upgrade. The new APIs are initially denied to PUBLIC and nonowner default ACL grantees.
+
+```sql
+splitjson.update_rows(p_table regclass,p_changes jsonb)
+  RETURNS TABLE(request_no integer,id bigint,updated boolean,revision text)
+splitjson.explain_update(p_table regclass,p_id bigint,p_operations jsonb) RETURNS jsonb
+splitjson.session_stats(p_table regclass) RETURNS jsonb
+splitjson.reset_session_stats(p_table regclass) RETURNS jsonb
+splitjson.create_compound_index(p_table regclass,p_name text,p_spec jsonb) RETURNS regclass
+splitjson.compound_index_ddl(p_table regclass,p_name text,p_spec jsonb) RETURNS SETOF text
+splitjson.register_compound_index(p_table regclass,p_index regclass,p_spec jsonb) RETURNS void
+splitjson.drop_compound_index(p_table regclass,p_index regclass) RETURNS void
+splitjson.import_rows(p_table regclass,p_rows jsonb) RETURNS bigint
+```
+
+`update_rows` takes an array of objects with `id`, `operations`, optional `expected_revision`. Operations are `{"op":"set","path":["state"],"value":"ready","create_missing":true}` or `{"op":"increment","path":["n"],"delta":1}`. `create_missing=true` and `delta=1` are defaults; set requires value (JSON null is present). Reject unknown keys, duplicate IDs, more than 1000 rows/16 MiB or 64 operations/8 MiB per row (`22023`). Stale/invalid visible-row tokens raise `40001`; PostgreSQL errors propagate atomically. No-op detection belongs to this new API; older APIs retain their existing behavior. Lock order reduces conflicts among these calls without promising immunity from external deadlocks. SELECT on id/doc and UPDATE on doc are required.
+
+`explain_update` takes the same operations and authorization. A missing/hidden row returns `visible=false,route=unknown,reason=missing_or_hidden,advisory=true`. A visible row returns `route=hot-only|repack`, a reason, `cold_read=false`, `advisory=true` and `write_blocked`. Repack validity may depend on cold values and is not checked. It uses the caller's snapshot, does not acquire a row write lock and does not allocate a revision. Fenced/follower relations can still be explained.
+
+Session counters default off (`splitjson.track_execution`). Each backend retains at most 128 effective-role/view entries with LRU eviction. `calls/successes/errors/changed_rows/hot_routes/repacks/missing_rows/prepares` count executions/attempts, including work later rolled back. `reset_session_stats` returns the prior snapshot then resets that entry; backend exit clears all entries. Counters are SELECT-authorized each time, never persistent audit records, never global totals, and contain no document values/private names. No plan cache is enabled; prepares remain visible.
+
+Compound `p_spec` is declarative: `keys` (1–8), `include` (id/business columns only), `unique=false`. Each key contains `column` or an exact typed `path`; path `kind` defaults to jsonb, with text/numeric/boolean alternatives. `collation` is valid for text/collatable columns; `order` is ASC/DESC; `nulls` is FIRST/LAST. Default ordering follows PostgreSQL; UNIQUE uses native NULLS DISTINCT. The total index attribute limit is 32. Typed paths enforce registered type guards. Partitioned UNIQUE requires id among keys. Ordinary create builds/registers in one transaction; concurrent DDL emits individual statements, with parent creation, concurrent leaves, attachment and registration. Run guards before generating typed concurrent plans. Registration verifies expression trees, collations, direction/NULLS, INCLUDE, uniqueness, default opclasses, validity and relation identity. Protected DDL rejects drift, allows index drop and removes its registration. Dropping an index leaves type guards in place. Manifest copy selects `compound_indexes` explicitly. No arbitrary SQL, partial predicates or GIN profile is accepted.
+
+`import_rows` accepts 0–128 logical rows and at most 8 MiB of server JSONB text. It inserts the batch in one statement; native uniqueness, types and constraints apply. This is an installer API, not an application upsert API. The CLI uses up to 128 rows and a 4 MiB client batch target, keeps all batches and target creation in one transaction, and verifies the same file descriptor/checksum twice. Manifest format remains 2 and imports accept versions 0.3.0/0.4.0. Explicit compound-index copying uses validated specs.

@@ -2,6 +2,8 @@
 
 [English](validation.md) | **简体中文** · [文档目录](README.zh-CN.md)
 
+本页是 0.3.0 历史报告。当前发行证据见 [0.4.0 验证](validation-040.zh-CN.md)与[修正基准](benchmark-040.zh-CN.md)。
+
 生产硬化测试已在 10.10.10.131 的全新独立实验中通过，环境为 **PostgreSQL 18.6**、Linux x86_64。实验从 `/usr/local/pgsql-18.6` 复制到唯一 `/tmp/pg_splitjson-lab.*` 前缀，使用私有 socket、`listen_addresses=''` 和全新 PGDATA；没有连接或修改任何现有 PostgreSQL 实例。原始日志位于 [validation/pg-splitjson-0.3.0/](validation/pg-splitjson-0.3.0/)。
 
 ## 发布与正确性
@@ -28,7 +30,7 @@
 
 ## 有界负载实测
 
-生产脚本使用 200 行、约 256 KiB cold 负载、四个 pgbench 客户端、每组八秒，并在 `state` 上建立一个文本 B-tree。数字只证明本配置的行为，不是通用基准或 SLA。
+历史脚本使用 200 行、JSON 封装前 16 KiB 的载荷字符串、四个 pgbench 客户端、每组八秒；只有 SplitJSON 在 `state` 上建立文本 B-tree，原生 JSONB 未建立等价表达式索引。参见[基准勘误](benchmark-errata-030.zh-CN.md)：旧延迟分位数误读时间戳列，不能作为有效延迟。下表保留 `validation/pg-splitjson-0.3.0/` 较早运行的观测值，并非最终 `n0UxNd` 运行，也不是对等索引比较。这些数字不是通用基准或 SLA。
 
 | 场景 | 报告 TPS | WAL 字节 |
 | --- | ---: | ---: |
@@ -49,6 +51,6 @@
 
 ## 限制与复现
 
-只有专用 API 提供快速路径契约。普通文档 DML 会重新拆分；同一行写入仍串行；热索引列变化可能阻止 HOT。不支持 原生视图 `ON CONFLICT`、跨布局逻辑复制重组和通用 duality view。详见[支持矩阵](support-matrix.zh-CN.md)和[生产运行手册](production-runbook.zh-CN.md)。
+只有专用 API 提供快速路径契约。普通文档 DML 会重新拆分；同一行写入仍串行；热索引列变化可能阻止 HOT。0.3.0 支持受管 RLS 和仅按 id 的 HASH/RANGE 存储。不支持原生视图 `ON CONFLICT`、跨布局自动逻辑重组和通用 duality view。详见[支持矩阵](support-matrix.zh-CN.md)和[生产运行手册](production-runbook.zh-CN.md)。
 
 使用 `./scripts/test-remote.sh root@10.10.10.131 /usr/local/pgsql-18.6` 复现。脚本复制工具链，只停止自身临时集群。

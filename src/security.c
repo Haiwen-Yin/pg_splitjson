@@ -37,6 +37,7 @@
 #include "utils/syscache.h"
 #include "utils/snapmgr.h"
 #include "utils/partcache.h"
+#include "utils/guc.h"
 #include "security.h"
 
 extern Datum pg_splitjson_pack(PG_FUNCTION_ARGS);
@@ -107,6 +108,74 @@ typedef struct EntryContext
 } EntryContext;
 
 static EntryContext *entry = NULL;
+
+/* Bounded per-backend/per-effective-role counters; no values, SQL, or names. */
+#define SJ_METRICS 8
+#define SJ_COUNTER_SLOTS 128
+static bool track_execution=false;
+static const char *metric_names[SJ_METRICS]={"calls","successes","errors","changed_rows","hot_routes","repacks","missing_rows","prepares"};
+typedef struct SessionCounter
+{
+    Oid caller;
+    Oid view;
+    uint64 tick;
+    uint64 counts[SJ_METRICS];
+} SessionCounter;
+static SessionCounter counters[SJ_COUNTER_SLOTS];
+static uint64 counter_tick=0;
+
+static SessionCounter *
+get_counter(Oid caller,Oid view)
+{
+    int i,oldest=0;
+    for (i=0;i<SJ_COUNTER_SLOTS;i++)
+    {
+        if (counters[i].caller==caller && counters[i].view==view)
+        { counters[i].tick=++counter_tick; return &counters[i]; }
+        if (counters[i].tick<counters[oldest].tick) oldest=i;
+    }
+    memset(&counters[oldest],0,sizeof(SessionCounter));
+    counters[oldest].caller=caller; counters[oldest].view=view; counters[oldest].tick=++counter_tick;
+    return &counters[oldest];
+}
+
+static void
+record_metric(const char *metric,uint64 amount)
+{
+    int i;
+    if (!track_execution || !entry || !OidIsValid(entry->view)) return;
+    for (i=0;i<SJ_METRICS;i++)
+        if (strcmp(metric,metric_names[i])==0)
+        { get_counter(entry->caller,entry->view)->counts[i]+=amount; return; }
+}
+
+PG_FUNCTION_INFO_V1(pg_splitjson_record);
+Datum
+pg_splitjson_record(PG_FUNCTION_ARGS)
+{
+    if (!entry) ereport(ERROR,(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),errmsg("diagnostics require trusted entry")));
+    if (!PG_ARGISNULL(0) && !PG_ARGISNULL(1) && PG_GETARG_INT64(1)>=0)
+        record_metric(text_to_cstring(PG_GETARG_TEXT_PP(0)),PG_GETARG_INT64(1));
+    PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(pg_splitjson_session_stats);
+Datum
+pg_splitjson_session_stats(PG_FUNCTION_ARGS)
+{
+    SessionCounter *counter;
+    StringInfoData out;
+    int i;
+    if (!entry || PG_ARGISNULL(0) || entry->view!=PG_GETARG_OID(0))
+        ereport(ERROR,(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),errmsg("diagnostics require trusted entry")));
+    counter=get_counter(entry->caller,entry->view);
+    initStringInfo(&out);
+    appendStringInfo(&out,"{\"enabled\":%s,\"capacity\":128,\"transactional\":false",track_execution ? "true":"false");
+    for (i=0;i<SJ_METRICS;i++) appendStringInfo(&out,",\"%s\":" UINT64_FORMAT,metric_names[i],counter->counts[i]);
+    appendStringInfoChar(&out,'}');
+    if (PG_GETARG_BOOL(1)) memset(counter->counts,0,sizeof(counter->counts));
+    PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,CStringGetDatum(out.data)));
+}
 
 Oid
 splitjson_entry_caller(void)
@@ -310,6 +379,8 @@ splitjson_prepare_caller(const char *sql, int nargs, Oid *types, Oid caller, Oid
 void
 splitjson_security_init(void)
 {
+    DefineCustomBoolVariable("splitjson.track_execution", "Collect bounded per-role backend execution counters.",
+                             NULL,&track_execution,false,PGC_USERSET,0,NULL,NULL,NULL);
     previous_analyze = post_parse_analyze_hook;
     post_parse_analyze_hook = splitjson_analyzed;
 }
@@ -339,6 +410,7 @@ call_implementation(FunctionCallInfo fcinfo, bool admin, bool trigger)
     char *name;
     int i;
     bool migration;
+    bool tracked;
 
     if (!HeapTupleIsValid(tuple))
         elog(ERROR, "public function is missing");
@@ -364,6 +436,7 @@ call_implementation(FunctionCallInfo fcinfo, bool admin, bool trigger)
     }
     else if (fcinfo->nargs > 0 && !PG_ARGISNULL(0) && get_fn_expr_argtype(fcinfo->flinfo,0)==REGCLASSOID)
         local.view = PG_GETARG_OID(0);
+    tracked=!admin && !trigger && OidIsValid(local.view) && strstr(name,"session_stats")==NULL;
     fmgr_info(implementation, &info);
     InitFunctionCallInfoData(*inner, &info, fcinfo->nargs, fcinfo->fncollation, fcinfo->context, fcinfo->resultinfo);
     for (i = 0; i < fcinfo->nargs; i++)
@@ -371,12 +444,15 @@ call_implementation(FunctionCallInfo fcinfo, bool admin, bool trigger)
     PG_TRY();
     {
         entry = &local;
+        if (tracked) record_metric("calls",1);
         result = FunctionCallInvoke(inner);
+        if (tracked) record_metric("successes",1);
         fcinfo->isnull = inner->isnull;
         entry = local.previous;
     }
     PG_CATCH();
     {
+        if (tracked) record_metric("errors",1);
         entry = local.previous;
         PG_RE_THROW();
     }
@@ -423,14 +499,13 @@ pg_splitjson_ddl_scope(PG_FUNCTION_ARGS)
  * array dimensions, domains, typmods and native composites are preserved.
  * The result descriptor is provided by the private implementation, and native
  * Datums are materialized without a JSON/text round-trip of returned data. */
-PG_FUNCTION_INFO_V1(pg_splitjson_query);
-Datum
-pg_splitjson_query(PG_FUNCTION_ARGS)
+static Datum
+managed_query(FunctionCallInfo fcinfo, bool native)
 {
     char *sql = text_to_cstring(PG_GETARG_TEXT_PP(0));
-    ArrayType *type_array = PG_GETARG_ARRAYTYPE_P(1);
-    ArrayType *value_array = PG_GETARG_ARRAYTYPE_P(2);
-    bool read_only = PG_GETARG_BOOL(3);
+    ArrayType *type_array = native ? NULL : PG_GETARG_ARRAYTYPE_P(1);
+    ArrayType *value_array = native ? NULL : PG_GETARG_ARRAYTYPE_P(2);
+    bool read_only = PG_GETARG_BOOL(native ? 4 : 3);
     Oid storage;
     bool isnull;
     Datum *type_values;
@@ -452,8 +527,13 @@ pg_splitjson_query(PG_FUNCTION_ARGS)
     if (entry == NULL || !OidIsValid(entry->view))
         ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE), errmsg("managed query requires a trusted data entry")));
     InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
-    deconstruct_array(type_array, REGTYPEOID, 4, true, TYPALIGN_INT, &type_values, &type_nulls, &ntypes);
-    deconstruct_array(value_array, TEXTOID, -1, false, TYPALIGN_INT, &text_values, &text_nulls, &nvalues);
+    if (native)
+        ntypes = nvalues = 3;
+    else
+    {
+        deconstruct_array(type_array, REGTYPEOID, 4, true, TYPALIGN_INT, &type_values, &type_nulls, &ntypes);
+        deconstruct_array(value_array, TEXTOID, -1, false, TYPALIGN_INT, &text_values, &text_nulls, &nvalues);
+    }
     if (ntypes != nvalues || ntypes > FUNC_MAX_ARGS)
         elog(ERROR, "managed query parameter mismatch");
     types = palloc(sizeof(Oid) * ntypes);
@@ -476,7 +556,16 @@ pg_splitjson_query(PG_FUNCTION_ARGS)
     {
         /* Param input and policy/user expressions execute as actual caller. */
         SetUserIdAndSecContext(entry->caller, saved_context | SECURITY_LOCAL_USERID_CHANGE);
-        for (i = 0; i < ntypes; i++)
+        if (native)
+        {
+            types[0]=INT8OID; types[1]=JSONBARRAYOID; types[2]=JSONBOID;
+            for (i=0; i<3; i++)
+            {
+                nulls[i]=PG_ARGISNULL(i+1) ? 'n' : ' ';
+                values[i]=PG_ARGISNULL(i+1) ? (Datum)0 : PG_GETARG_DATUM(i+1);
+            }
+        }
+        else for (i = 0; i < ntypes; i++)
         {
             Oid input;
             Oid io_param;
@@ -488,6 +577,7 @@ pg_splitjson_query(PG_FUNCTION_ARGS)
             getTypeInputInfo(types[i], &input, &io_param);
             values[i] = OidInputFunctionCall(input, text_nulls[i] ? NULL : TextDatumGetCString(text_values[i]), io_param, -1);
         }
+        record_metric("prepares",1);
         plan = splitjson_prepare_caller(sql, ntypes, types, entry->caller, storage);
         if (SPI_execute_plan(plan, values, nulls, read_only, 0) < 0 || SPI_tuptable == NULL)
             elog(ERROR, "managed statement must return rows");
@@ -509,6 +599,20 @@ pg_splitjson_query(PG_FUNCTION_ARGS)
     }
     PG_END_TRY();
     PG_RETURN_NULL();
+}
+
+PG_FUNCTION_INFO_V1(pg_splitjson_query);
+Datum
+pg_splitjson_query(PG_FUNCTION_ARGS)
+{
+    return managed_query(fcinfo,false);
+}
+
+PG_FUNCTION_INFO_V1(pg_splitjson_query_native);
+Datum
+pg_splitjson_query_native(PG_FUNCTION_ARGS)
+{
+    return managed_query(fcinfo,true);
 }
 
 /* Temporary lab gate entry: only created in tests/security_gate.sql. */
@@ -897,6 +1001,60 @@ pg_splitjson_index_match(PG_FUNCTION_ARGS)
         result=IsA(expected,Var) && ((Var *)expected)->varattno==column;
     else if (result)
         result=list_length(expressions)==1 && equal(expected,linitial(expressions));
+    index_close(relation,AccessShareLock);
+    PG_RETURN_BOOL(result);
+}
+
+/* Verify declarative compound indexes by analyzed expression trees, attribute
+ * numbers, collations, ordering, default opclasses, INCLUDE and uniqueness. */
+PG_FUNCTION_INFO_V1(pg_splitjson_compound_index_match);
+Datum
+pg_splitjson_compound_index_match(PG_FUNCTION_ARGS)
+{
+    Oid index=PG_GETARG_OID(0), storage=PG_GETARG_OID(1);
+    Datum *exprs,*includes,*options;
+    bool *enulls,*inulls,*onulls;
+    int ne,ni,no,i,expression_no=0;
+    StringInfoData sql;
+    Query *query;
+    Relation relation;
+    List *expressions;
+    bool result;
+    if (!entry || !entry->admin)
+        ereport(ERROR,(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),errmsg("index verification requires trusted management")));
+    deconstruct_array(PG_GETARG_ARRAYTYPE_P(2),TEXTOID,-1,false,TYPALIGN_INT,&exprs,&enulls,&ne);
+    deconstruct_array(PG_GETARG_ARRAYTYPE_P(3),TEXTOID,-1,false,TYPALIGN_INT,&includes,&inulls,&ni);
+    deconstruct_array(PG_GETARG_ARRAYTYPE_P(4),INT4OID,4,true,TYPALIGN_INT,&options,&onulls,&no);
+    if (ne<1 || ne>8 || no!=ne || ne+ni>32) PG_RETURN_BOOL(false);
+    initStringInfo(&sql); appendStringInfoString(&sql,"SELECT ");
+    for (i=0;i<ne;i++)
+    {
+        if (enulls[i] || onulls[i]) PG_RETURN_BOOL(false);
+        appendStringInfo(&sql,"%s%s",i ? ",":"",TextDatumGetCString(exprs[i]));
+    }
+    appendStringInfo(&sql," FROM %s",quote_qualified_identifier(get_namespace_name(get_rel_namespace(storage)),get_rel_name(storage)));
+    query=parse_analyze_fixedparams(linitial_node(RawStmt,raw_parser(sql.data,RAW_PARSE_DEFAULT)),sql.data,NULL,0,NULL);
+    relation=index_open(index,AccessShareLock); expressions=RelationGetIndexExpressions(relation);
+    result=relation->rd_index->indrelid==storage && relation->rd_index->indisvalid && relation->rd_index->indisready &&
+        relation->rd_index->indnkeyatts==ne && relation->rd_index->indnatts==ne+ni &&
+        relation->rd_index->indisunique==PG_GETARG_BOOL(5) && !relation->rd_index->indnullsnotdistinct &&
+        RelationGetIndexPredicate(relation)==NIL && relation->rd_rel->relam==BTREE_AM_OID;
+    for (i=0;result && i<ne;i++)
+    {
+        Node *expected=(Node *)list_nth_node(TargetEntry,query->targetList,i)->expr;
+        AttrNumber column=relation->rd_index->indkey.values[i];
+        result=relation->rd_indcollation[i]==exprCollation(expected) && relation->rd_indoption[i]==DatumGetInt32(options[i]);
+        while (IsA(expected,CollateExpr)) expected=(Node *)((CollateExpr *)expected)->arg;
+        expected=eval_const_expressions(NULL,expected);
+        if (column!=0) result=result && IsA(expected,Var) && ((Var *)expected)->varattno==column;
+        else
+        {
+            if (expression_no>=list_length(expressions)) result=false;
+            else result=result && equal(expected,list_nth(expressions,expression_no++));
+        }
+    }
+    for (i=0;result && i<ni;i++)
+        result=!inulls[i] && relation->rd_index->indkey.values[ne+i]==get_attnum(storage,TextDatumGetCString(includes[i]));
     index_close(relation,AccessShareLock);
     PG_RETURN_BOOL(result);
 }

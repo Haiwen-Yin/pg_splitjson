@@ -4,7 +4,7 @@ set -Eeuo pipefail
 source_root=$(cd "$(dirname "$0")/.." && pwd)
 pg_source=${1:-/usr/local/pgsql-18.6}
 profile=${PG_SPLITJSON_LAB_PROFILE:-full}
-[[ "$profile" =~ ^(full|security-gate|wal-gate|capabilities|online|replication)$ ]]
+[[ "$profile" =~ ^(full|security-gate|wal-gate|capabilities|online|replication|benchmark|scale|benchmark-030|memory)$ ]]
 lab=${PG_SPLITJSON_LAB_ROOT:-$(mktemp -d /tmp/pg_splitjson-lab.XXXXXX)}
 if [[ $(id -u) = 0 ]]; then
     run_as=${PG_SPLITJSON_RUN_AS:-pgsql}
@@ -32,6 +32,7 @@ pgbin="$lab/pgsql/bin"
 {
     date -u
     uname -srm
+    if [[ -f "$lab/source/.baseline-commit" ]]; then cat "$lab/source/.baseline-commit"; fi
     "$pgbin/pg_config" --version
     printf 'Install prefix: %s\nData directory: %s\nSocket: %s\n' "$lab/pgsql" "$lab/data" "$lab/runtime/socket"
 } >"$lab/results/environment.log"
@@ -46,6 +47,7 @@ run_pg "$pgbin/initdb" -D "$lab/data" --no-locale --encoding=UTF8 \
 # Recovery validation needs an archived WAL stream and replication senders. The
 # archive is private to this fresh lab; no host cluster configuration is read.
 printf '%s\n' \
+    "track_functions = 'all'" \
     'wal_level = logical' \
     "output_plugin_libraries = 'pgoutput, test_decoding, pg_splitjson_decode'" \
     'max_wal_senders = 8' \
@@ -92,13 +94,45 @@ if [[ "$profile" = replication || "$profile" = full ]]; then
         -o "-k $lab/runtime/subscriber-socket -p 65421 -c listen_addresses='' -c session_preload_libraries=pg_splitjson -c wal_retrieve_retry_interval=100ms" -w start >"$lab/results/subscriber-startup.log" 2>&1
     printf 'Subscriber data directory: %s\nSubscriber socket: %s\n' "$lab/subscriber-data" "$lab/runtime/subscriber-socket" >>"$lab/results/environment.log"
 fi
+run_scale040() {
+    run_pg env "${run_as_env[@]}" "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/capabilities_040.sql" >"$lab/results/capabilities_040.log" 2>&1
+    run_pg env "${run_as_env[@]}" "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/planning_040.sql" >"$lab/results/planning_040.log" 2>&1
+    run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/concurrency_040.py" >"$lab/results/concurrency_040.log" 2>&1
+    run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/bounded_040.py" >"$lab/results/bounded_040.log" 2>&1
+    run_pg env "${run_as_env[@]}" "$pgbin/createdb" upgrade_040
+    run_pg env "${run_as_env[@]}" PGDATABASE=upgrade_040 "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/upgrade_040.sql" >"$lab/results/upgrade_040.log" 2>&1
+    run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/catalog_040.py" >"$lab/results/catalog_040.log" 2>&1
+    run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/index_cost_040.py" >"$lab/results/index_cost_040.log" 2>&1
+    run_pg env "${run_as_env[@]}" "$pgbin/pg_dump" -Fc -f "$lab/results/scale.dump" "${PGDATABASE:?}"
+    run_pg env "${run_as_env[@]}" "$pgbin/createdb" restored_040
+    run_pg env "${run_as_env[@]}" PGOPTIONS='-c session_replication_role=replica' "$pgbin/pg_restore" --exit-on-error -d restored_040 "$lab/results/scale.dump" >"$lab/results/restore_040.log" 2>&1
+    run_pg env "${run_as_env[@]}" PGDATABASE=restored_040 "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/restore_040.sql" >>"$lab/results/restore_040.log" 2>&1
+}
+if [[ "$profile" = scale ]]; then
+    run_scale040
+    printf '%s\n' '0.4.0 capability checks passed.'
+    exit 0
+fi
+if [[ "$profile" = memory ]]; then
+    run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/memory_benchmark_040.py" >"$lab/results/memory-benchmark.log" 2>&1
+    printf '%s\n' 'Fixed-count memory checks passed.'
+    exit 0
+fi
+if [[ "$profile" = benchmark || "$profile" = benchmark-030 ]]; then
+    run_pg env "${run_as_env[@]}" "$lab/source/tests/production_benchmark.sh" "$pgbin" >"$lab/results/production-benchmark.log" 2>&1
+    run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/scale_benchmark.py" >"$lab/results/scale-benchmark.log" 2>&1
+    printf '%s\n' 'Corrected benchmark checks passed.'
+    exit 0
+fi
 if [[ "$profile" = replication ]]; then
     run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/replication_030.py" >"$lab/results/replication_030.log" 2>&1
+    run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/replication_040.py" >"$lab/results/replication_040.log" 2>&1
     printf '%s\n' 'Native logical replication checks passed.'
     exit 0
 fi
 if [[ "$profile" = online ]]; then
     run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/online_030.py" >"$lab/results/online_030.log" 2>&1
+    run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/online_040.py" >"$lab/results/online_040.log" 2>&1
     printf '%s\n' 'Online migration checks passed.'
     exit 0
 fi
@@ -151,6 +185,17 @@ run_pg env "${run_as_env[@]}" "$pgbin/createdb" restored
 run_pg env "${run_as_env[@]}" PGOPTIONS='-c session_replication_role=replica' "$pgbin/pg_restore" --exit-on-error -d restored "$lab/results/backup.dump" >"$lab/results/restore.log" 2>&1
 run_pg env "${run_as_env[@]}" PGDATABASE=restored "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/restore.sql" >>"$lab/results/restore.log" 2>&1
 run_pg env "${run_as_env[@]}" "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/benchmark.sql" >"$lab/results/benchmark.log" 2>&1
-run_pg env "${run_as_env[@]}" "$lab/source/tests/production_benchmark.sh" "$pgbin" >"$lab/results/production-benchmark.log" 2>&1
+run_pg env "${run_as_env[@]}" "$pgbin/createdb" capabilities_040
+PGDATABASE=capabilities_040 run_scale040
+run_pg env "${run_as_env[@]}" "$pgbin/createdb" online_040
+run_pg env "${run_as_env[@]}" PGDATABASE=online_040 PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/online_030.py" >"$lab/results/online_030.log" 2>&1
+run_pg env "${run_as_env[@]}" PGDATABASE=online_040 PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/online_040.py" >"$lab/results/online_040.log" 2>&1
+run_pg env "${run_as_env[@]}" "$pgbin/createdb" replication_040
+run_pg env "${run_as_env[@]}" PGDATABASE=replication_040 PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/replication_030.py" >"$lab/results/replication_030.log" 2>&1
+run_pg env "${run_as_env[@]}" PGDATABASE=replication_040 PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/replication_040.py" >"$lab/results/replication_040.log" 2>&1
+run_pg env "${run_as_env[@]}" "$pgbin/createdb" security_gate
+run_pg env "${run_as_env[@]}" PGDATABASE=security_gate "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/security_gate.sql" >"$lab/results/security_gate.log" 2>&1
+run_pg env "${run_as_env[@]}" "$pgbin/createdb" wal_gate
+run_pg env "${run_as_env[@]}" PGDATABASE=wal_gate PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/wal_gate.py" >"$lab/results/wal_gate.log" 2>&1
 run_pg env "${run_as_env[@]}" "$lab/source/tests/recovery.sh" "$pgbin" "$lab" "$lab/data" "$lab/runtime/socket" "$port" >"$lab/results/recovery.log" 2>&1
 printf '%s\n' 'All checks passed.'

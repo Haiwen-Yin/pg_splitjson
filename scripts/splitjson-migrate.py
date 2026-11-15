@@ -11,6 +11,8 @@ import importlib.util
 import json
 import re
 import sys
+from contextlib import closing
+from splitjson_runner import RunnerLease, TransactionSpool, migration_owned
 from splitjson_libpq import Connection, DatabaseError, identifier, qualified
 
 
@@ -23,8 +25,19 @@ def configure(db):
     db.execute("SET DateStyle='ISO,YMD'; SET TimeZone='UTC'; SET IntervalStyle='postgres'; SET extra_float_digits=3")
 
 
+def validate_limits(memory_bytes,spill_bytes,max_row_bytes,lease_seconds):
+    if not 1024<=memory_bytes<=64*1024*1024 or not memory_bytes<=spill_bytes<=16*1024*1024*1024:
+        raise ValueError('memory-bytes must be 1024..67108864; spill-bytes must be memory-bytes..17179869184')
+    if not 1024<=max_row_bytes<=64*1024*1024:
+        raise ValueError('max-row-bytes must be 1024..67108864')
+    if not 1<=lease_seconds<=3600:
+        raise ValueError('lease-seconds must be 1..3600')
+
+
 class Migration:
-    def __init__(self, db, job):
+    def __init__(self, db, job, *, memory_bytes=1024*1024, spill_bytes=1024*1024*1024, max_row_bytes=8*1024*1024, spool_dir=None, lease_seconds=300):
+        validate_limits(memory_bytes,spill_bytes,max_row_bytes,lease_seconds)
+        self.memory_bytes=memory_bytes;self.spill_bytes=spill_bytes;self.max_row_bytes=max_row_bytes;self.spool_dir=spool_dir;self.lease_seconds=lease_seconds;self.lease=None
         self.db=db; self.job=int(job); configure(db)
         rows=db.execute('SELECT * FROM splitjson._jobs WHERE id=$1::bigint',[self.job])
         if len(rows)!=1: raise ValueError('migration task is missing')
@@ -55,6 +68,7 @@ class Migration:
                               'WHERE attrelid=$1::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum',[relation])
 
     def _mark(self,state,position=None,detail=None):
+        if self.lease: self.lease.check()
         self.db.execute('SELECT splitjson.mark_migration_state($1::bigint,$2,$3::pg_lsn,$4::jsonb)',
                         [self.job,state,position,json.dumps(detail or {})])
 
@@ -88,6 +102,7 @@ class Migration:
         self.db.execute('INSERT INTO splitjson._migration_rows(job_id,id,columns) VALUES($1::bigint,$2::bigint,$3::jsonb) '
                         'ON CONFLICT(job_id,id) DO UPDATE SET columns=EXCLUDED.columns',[self.job,state['id'],json.dumps(state)])
 
+    @migration_owned
     def copy(self,after_snapshot=None,batch_size=1000):
         if self.info['state']!='prepare': raise ValueError('snapshot copy requires prepare state')
         if not 1<=batch_size<=10000: raise ValueError('copy batch size must be between 1 and 10000')
@@ -101,18 +116,20 @@ class Migration:
             self._mark('copying',start,{'snapshot_complete':False})
             if after_snapshot: after_snapshot()
             # Keep the exporting backend alive through scan + target commit.
-            reader.execute('DECLARE sj_copy NO SCROLL CURSOR FOR SELECT '+','.join(identifier(c['name'])+'::text AS '+identifier(c['name']) for c in self.source_columns)+
-                           ' FROM '+self.source_sql+' ORDER BY id')
-            copied=0
-            while True:
-                rows=reader.execute('FETCH FORWARD %d FROM sj_copy'%batch_size)
-                if not rows: break
-                self.db.execute('BEGIN')
-                try:
-                    for row in rows: self._write(row)
-                    self.db.execute('COMMIT'); copied+=len(rows)
-                except BaseException:
-                    self.db.execute('ROLLBACK'); raise
+            copy_sql='SELECT '+','.join(identifier(c['name'])+'::text AS '+identifier(c['name']) for c in self.source_columns)+' FROM '+self.source_sql+' ORDER BY id'
+            copied=0; in_transaction=False
+            try:
+                with closing(reader.iterate(copy_sql,max_row_bytes=self.max_row_bytes)) as rows:
+                    for row in rows:
+                        if not in_transaction:
+                            self.lease.check();self.db.execute('BEGIN');in_transaction=True
+                        self._write(row);copied+=1
+                        if copied%batch_size==0:
+                            self.lease.check();self.db.execute('COMMIT');in_transaction=False
+                if in_transaction: self.lease.check();self.db.execute('COMMIT');in_transaction=False
+            except BaseException:
+                if in_transaction: self.db.execute('ROLLBACK')
+                raise
             self._mark('catching_up',start,{'snapshot_complete':True,'copied_rows':copied})
             reader.execute('COMMIT')
             return copied
@@ -150,6 +167,7 @@ class Migration:
         if old_id and old_id!=new_id: self._delete(old_id)
         self._write(state)
 
+    @migration_owned
     def advance(self,until=None,after_commit=None,after_apply=None):
         try:
             return self._advance(until,after_commit,after_apply)
@@ -169,43 +187,58 @@ class Migration:
         if lsn(slot['confirmed_flush_lsn'])>lsn(progress): raise ValueError('slot was advanced beyond committed task progress')
         if until is None: until=self.db.execute('SELECT pg_current_wal_lsn() lsn')[0]['lsn']
         if lsn(until)<lsn(progress): raise ValueError('requested replay boundary precedes committed progress')
-        events=self.db.execute("SELECT data FROM pg_logical_slot_peek_changes($1,$2::pg_lsn,NULL,'source',$3)",[self.slot,until,self.source])
-        pending=None; count=0
-        for row in events:
-            event=json.loads(row['data'])
-            if event.get('v')!=1: raise ValueError('unsupported decoding protocol')
-            if event['event']=='begin':
-                if pending is not None: raise ValueError('nested transaction event')
-                pending=[]
-            elif event['event']=='commit':
-                if pending is None: raise ValueError('commit without begin')
-                end=event['end_lsn']
-                if lsn(end)>lsn(until): raise ValueError('decoded transaction exceeds requested boundary')
-                if lsn(end)>lsn(progress) and pending:
-                    self.db.execute('BEGIN')
-                    try:
-                        for change in pending: self._apply(change)
-                        if after_apply: after_apply(end)
-                        self._mark('catching_up',end)
-                        self.db.execute('COMMIT')
-                    except BaseException:
-                        self.db.execute('ROLLBACK'); raise
-                    progress=end; count+=len(pending)
-                    if after_commit: after_commit(end)
-                # This acknowledgement always follows the target+state commit.
-                pending=None
-            else:
-                if pending is None: raise ValueError('change outside transaction')
-                pending.append(event)
-        if pending is not None: raise ValueError('incomplete source transaction')
+        count=0; spilled=0; peak_spool=0; decoded_batches=0
+        # Native decoding SRFs materialize into work_mem-backed tuplestores;
+        # bound that server memory and temporary disk as well as the client.
+        with Connection() as reader:
+            configure(reader);reader.execute("SET work_mem='4MB'; SET temp_file_limit='1GB'")
+            while True:
+                self.lease.check();pending=None;emitted=0;last_commit=None
+                try:
+                    with closing(reader.iterate("SELECT data FROM pg_logical_slot_peek_changes($1,$2::pg_lsn,4096,'source',$3)",[self.slot,until,self.source],self.max_row_bytes)) as events:
+                        for row in events:
+                            event=json.loads(row['data']);emitted+=1
+                            if event.get('v')!=1: raise ValueError('unsupported decoding protocol')
+                            if event['event']=='begin':
+                                if pending is not None: raise ValueError('nested transaction event')
+                                pending=TransactionSpool(self.memory_bytes,self.spill_bytes,self.spool_dir)
+                            elif event['event']=='commit':
+                                if pending is None: raise ValueError('commit without begin')
+                                end=event['end_lsn'];last_commit=end
+                                if lsn(end)>lsn(until): raise ValueError('transaction exceeds requested boundary')
+                                peak_spool=max(peak_spool,pending.size);spilled+=int(pending.spilled)
+                                if lsn(end)>lsn(progress):
+                                    self.lease.check();self.db.execute('BEGIN')
+                                    try:
+                                        for raw in pending: self._apply(json.loads(raw))
+                                        if after_apply and pending.count: after_apply(end)
+                                        self._mark('catching_up',end)
+                                        self.lease.check();self.db.execute('COMMIT')
+                                    except BaseException: self.db.execute('ROLLBACK');raise
+                                    progress=end;count+=pending.count
+                                    if after_commit and pending.count: after_commit(end)
+                                pending.close();pending=None
+                            else:
+                                if pending is None: raise ValueError('change outside transaction')
+                                pending.append(row['data'])
+                    decoded_batches+=1
+                    if pending is not None: raise ValueError('incomplete source transaction')
+                finally:
+                    if pending is not None: pending.close()
+                if not emitted: break
+                if last_commit is None: raise ValueError('decoding produced no complete transaction')
+                # A limited peek ends only after a whole source transaction.
+                # Acknowledge committed progress before reading the next page.
+                self.lease.ack(self.slot,progress)
         # Empty/unrelated WAL may end after the last emitted commit. Advancing
         # is safe only after all events through the fixed boundary were applied.
         self.db.execute('BEGIN')
-        try: self._mark('ready',until,{'last_applied_changes':count}); self.db.execute('COMMIT')
+        try: self._mark('ready',until,{'last_applied_changes':count,'spilled_transactions':spilled,'peak_transaction_bytes':peak_spool,'decoded_batches':decoded_batches}); self.db.execute('COMMIT')
         except BaseException: self.db.execute('ROLLBACK'); raise
-        advanced=self.db.execute('SELECT pg_replication_slot_advance($1,$2::pg_lsn) confirmed',[self.slot,until])[0]
-        return {'job':self.job,'state':'ready','position':until,'changes':count,'source_retained':True,'cutover_requires_fence':True}
+        self.lease.ack(self.slot,until)
+        return {'job':self.job,'state':'ready','position':until,'changes':count,'spilled_transactions':spilled,'peak_transaction_bytes':peak_spool,'decoded_batches':decoded_batches,'source_retained':True,'cutover_requires_fence':True}
 
+    @migration_owned
     def complete(self):
         fence=self.db.execute('SELECT splitjson.fence_writes($1::regclass,true) lsn',[self.source])[0]['lsn']
         self.advance(fence)
@@ -214,22 +247,36 @@ class Migration:
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='command')
-    p=sub.add_parser('start'); p.add_argument('--source',required=True); p.add_argument('--target',required=True); p.add_argument('--paths',required=True); p.add_argument('--options',default='{}')
+    p=sub.add_parser('start'); p.add_argument('--source',required=True); p.add_argument('--target',required=True); p.add_argument('--paths',required=True); p.add_argument('--options',default='{}');p.add_argument('--copy-batch-rows',type=int,default=1000)
+    runners=[p]
     for cmd in ('advance','status','abort','complete'):
         p=sub.add_parser(cmd); p.add_argument('--job',required=True,type=int)
         if cmd=='advance': p.add_argument('--until')
+        if cmd in ('advance','complete'): runners.append(p)
+    for command in runners:
+        command.add_argument('--memory-bytes',type=int,default=1024*1024)
+        command.add_argument('--spill-bytes',type=int,default=1024*1024*1024)
+        command.add_argument('--max-row-bytes',type=int,default=8*1024*1024)
+        command.add_argument('--spool-dir',help='operator-selected private temporary directory')
+        command.add_argument('--lease-seconds',type=int,default=300)
     args=parser.parse_args()
     if args.command is None: parser.error('a command is required')
+    limits={}
+    if args.command in ('start','advance','complete'):
+        try: validate_limits(args.memory_bytes,args.spill_bytes,args.max_row_bytes,args.lease_seconds)
+        except ValueError as error: parser.error(str(error))
+        limits={name:getattr(args,name) for name in ('memory_bytes','spill_bytes','max_row_bytes','spool_dir','lease_seconds')}
+    if args.command=='start' and not 1<=args.copy_batch_rows<=10000: parser.error('copy-batch-rows must be 1..10000')
     try:
         with Connection() as db:
             if args.command=='start':
                 job=int(db.execute('SELECT splitjson.prepare_online_migration($1::regclass,$2,$3::jsonb,$4::jsonb) job',
                                    [args.source,args.target,args.paths,args.options])[0]['job'])
-                task=Migration(db,job); task.copy(); output=task.advance()
+                task=Migration(db,job,**limits); task.copy(batch_size=args.copy_batch_rows); output=task.advance()
             elif args.command=='status': output=json.loads(db.execute('SELECT splitjson.migration_status($1::bigint) value',[args.job])[0]['value'] or 'null')
             elif args.command=='abort': db.execute('SELECT splitjson.abort_migration($1::bigint)',[args.job]); output={'job':args.job,'state':'aborted','target_retained':True}
-            elif args.command=='complete': output=Migration(db,args.job).complete()
-            else: output=Migration(db,args.job).advance(args.until)
+            elif args.command=='complete': output=Migration(db,args.job,**limits).complete()
+            else: output=Migration(db,args.job,**limits).advance(args.until)
         print(json.dumps(output,sort_keys=True))
     except (DatabaseError,ValueError,OSError) as error:
         print(str(error) if isinstance(error,DatabaseError) else 'Migration protocol/preconditions failed; task requires review.',file=sys.stderr)

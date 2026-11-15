@@ -2,6 +2,8 @@
 
 **English** | [简体中文](validation.zh-CN.md) · [Documentation](README.md)
 
+Historical 0.3.0 report. Current release evidence is in [0.4.0 validation](validation-040.md) and [corrected benchmarks](benchmark-040.md).
+
 The production-hardening suite passed on **PostgreSQL 18.6**, Linux x86_64, in a fresh isolated lab copied from `/usr/local/pgsql-18.6` on 10.10.10.131. The lab used a unique `/tmp/pg_splitjson-lab.*` prefix, private socket, `listen_addresses=''`, and a new PGDATA; no existing PostgreSQL instance was connected to or changed. Raw logs are in [validation/pg-splitjson-0.3.0/](validation/pg-splitjson-0.3.0/).
 
 ## Release and correctness
@@ -28,7 +30,7 @@ Physical recovery is only supported with the same PostgreSQL minor/ABI and exten
 
 ## Bounded workload measurements
 
-The production harness used 200 rows, approximately 256 KiB cold payloads, four pgbench clients, eight seconds per case, and one text B-tree on `state`. These values are evidence for this setup, not a general benchmark or SLA.
+The historical harness used 200 rows, a 16 KiB payload string before JSON framing, four pgbench clients and eight seconds per case. Only SplitJSON received a text B-tree on `state`; native JSONB did not receive an equivalent expression index. See the [benchmark corrections](benchmark-errata-030.md): the old latency percentiles parse a timestamp column and are invalid. The table below retains observations of the earlier run under `validation/pg-splitjson-0.3.0/`, not the final `n0UxNd` run or a fair equivalent-index comparison. These values are not a general benchmark or SLA.
 
 | Case | Reported TPS | WAL bytes |
 | --- | ---: | ---: |
@@ -49,6 +51,6 @@ The split hot arm reduced WAL for this same-row case by about 86.5%. Cold reads 
 
 ## Limits and reproduction
 
-Only the dedicated APIs promise the fast path. Regular changed-document view DML repacks; same-row writers still serialize; indexed hot columns may prevent HOT. RLS, partitioned managed relations, view `ON CONFLICT`, automatic logical replication reassembly and general duality views are excluded. See the [support matrix](support-matrix.md) and [production runbook](production-runbook.md).
+Only the dedicated APIs promise the fast path. Regular changed-document view DML repacks; same-row writers still serialize; indexed hot columns may prevent HOT. Managed RLS and id-only HASH/RANGE storage are supported in 0.3.0. Native view `ON CONFLICT`, cross-layout automatic logical reassembly and general duality views are excluded. See the [support matrix](support-matrix.md) and [production runbook](production-runbook.md).
 
 Reproduce with `./scripts/test-remote.sh root@10.10.10.131 /usr/local/pgsql-18.6`. The script copies the toolchain and stops only its own temporary cluster.

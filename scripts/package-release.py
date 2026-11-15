@@ -44,6 +44,7 @@ def release_files() -> list[Path]:
     files += sorted(Path("sql").glob("pg_splitjson--*.sql"))
     files += sorted(Path("sql/parts").glob("*.sql"))
     files += sorted(Path("sql/parts-0.3.0").glob("*.sql"))
+    files += sorted(Path("sql/parts-0.4.0").glob("*.sql"))
     files += sorted(Path("scripts").glob("*.py"))
     files += sorted(Path("scripts").glob("*.sh"))
     files += sorted(Path("tests").glob("*.sql"))
@@ -56,6 +57,18 @@ def release_files() -> list[Path]:
         "docs/README.zh-CN.md",
         "docs/api-reference.md",
         "docs/api-reference.zh-CN.md",
+        "docs/benchmark-040.md",
+        "docs/benchmark-040.zh-CN.md",
+        "docs/memory-benchmark-040.md",
+        "docs/memory-benchmark-040.zh-CN.md",
+        "docs/benchmark-errata-030.md",
+        "docs/benchmark-errata-030.zh-CN.md",
+        "docs/capabilities-030.md",
+        "docs/capabilities-030.zh-CN.md",
+        "docs/development-plan-030.md",
+        "docs/development-plan-030.zh-CN.md",
+        "docs/development-plan-040.md",
+        "docs/development-plan-040.zh-CN.md",
         "docs/design-rationale.md",
         "docs/design-rationale.zh-CN.md",
         "docs/introduction.md",
@@ -68,6 +81,13 @@ def release_files() -> list[Path]:
         "docs/validation.zh-CN.md",
         "docs/validation-030.md",
         "docs/validation-030.zh-CN.md",
+        "docs/validation-040.md",
+        "docs/validation-040.zh-CN.md",
+        "docs/validation-early-010.md",
+        "docs/validation-early-010.zh-CN.md",
+        "docs/validation-prototype.md",
+        "docs/release-contract-040.md",
+        "docs/release-contract-040.zh-CN.md",
         "docs/production-runbook.md",
         "docs/production-runbook.zh-CN.md",
         "docs/support-matrix.md",

@@ -1,8 +1,8 @@
-# PG SplitJSON 0.3.0 API 参考
+# PG SplitJSON 0.4.0 API 参考
 
 [English](api-reference.md) | **简体中文** · [文档目录](README.zh-CN.md)
 
-本文列出 **PostgreSQL Split JSON Storage Extension（PG SplitJSON）0.3.0** 的业务 API。安装 `pg_splitjson`，使用 `splitjson` schema。签名以[安装 SQL](../sql/pg_splitjson--0.3.0.sql)为依据。
+本文列出 **PostgreSQL Split JSON Storage Extension（PG SplitJSON）0.4.0** 的业务 API。安装 `pg_splitjson`，使用 `splitjson` schema。签名以[安装 SQL](../sql/pg_splitjson--0.4.0.sql)为依据。
 
 ## 通用约定
 
@@ -208,8 +208,7 @@ SELECT splitjson.migrate_table('public.api_source', 'public.api_copy',
 SELECT * FROM public.api_copy;
 SELECT * FROM public.api_source; -- 源表未修改。
 
-GRANT USAGE ON SCHEMA public, splitjson TO app_role;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.api_events TO app_role;
+SELECT splitjson.grant_access('public.api_events','app_role','write');
 
 -- 检查结果后清理。
 SELECT splitjson.drop_table('public.api_copy');
@@ -275,3 +274,30 @@ JSON Patch 按 RFC 6901/6902 实现六种操作、转义指针、数组位置和
 | `splitjson.column_type(text)` | text；规范化 SQL 类型声明，保留 typmod，拒绝伪类型 |
 
 这些 C 函数为 STRICT，任意 SQL NULL 参数会直接返回 SQL NULL 而不调用函数体，与业务 API 显式拒绝 SQL NULL 不同。不要把 `template` 当作完整文档，也不要独立修改内部 cold/hot 列。
+
+## 0.4.0 APIs
+
+[冻结签名、profile、权限和资源限制](release-contract-040.zh-CN.md)。新增管理 API 仅供扩展安装者使用。`grant_access(...,'read')` 增加两个会话计数 API；`grant_access(...,'write')` 还增加 `update_rows` 和 `explain_update`。升级后既有角色需显式重新授权。新增 API 默认拒绝 PUBLIC 和非所有者的默认 ACL 授权对象。
+
+```sql
+splitjson.update_rows(p_table regclass,p_changes jsonb)
+  RETURNS TABLE(request_no integer,id bigint,updated boolean,revision text)
+splitjson.explain_update(p_table regclass,p_id bigint,p_operations jsonb) RETURNS jsonb
+splitjson.session_stats(p_table regclass) RETURNS jsonb
+splitjson.reset_session_stats(p_table regclass) RETURNS jsonb
+splitjson.create_compound_index(p_table regclass,p_name text,p_spec jsonb) RETURNS regclass
+splitjson.compound_index_ddl(p_table regclass,p_name text,p_spec jsonb) RETURNS SETOF text
+splitjson.register_compound_index(p_table regclass,p_index regclass,p_spec jsonb) RETURNS void
+splitjson.drop_compound_index(p_table regclass,p_index regclass) RETURNS void
+splitjson.import_rows(p_table regclass,p_rows jsonb) RETURNS bigint
+```
+
+`update_rows` 接受对象数组，每项包含 `id`、`operations` 和可选 `expected_revision`。操作为 `{"op":"set","path":["state"],"value":"ready","create_missing":true}` 或 `{"op":"increment","path":["n"],"delta":1}`。默认 `create_missing=true`、`delta=1`；set 必须有 value（JSON null 表示存在）。未知键、重复 ID、超过 1000 行/16 MiB 或每行 64 操作/8 MiB 均报 `22023`。可见行令牌过期/非法报 `40001`；PostgreSQL 错误原子传播。无变化检测属于新 API；旧 API 保留原行为。锁顺序减少本接口之间的冲突，但不保证不会与外部写入死锁。需要 id/doc SELECT 和 doc UPDATE 权限。
+
+`explain_update` 使用同一操作和授权。缺失/隐藏行返回 `visible=false,route=unknown,reason=missing_or_hidden,advisory=true`；可见行返回 `route=hot-only|repack`、原因、`cold_read=false`、`advisory=true` 和 `write_blocked`。回退合法性可能依赖 cold 值，诊断不检查。使用调用者快照，不取行写锁、不分配版本。被屏障保护或 follower 关系仍可诊断。
+
+会话计数默认关闭（`splitjson.track_execution`）。每个后端至多保留 128 个有效角色/视图条目，按 LRU 淘汰。`calls/successes/errors/changed_rows/hot_routes/repacks/missing_rows/prepares` 记录执行/尝试，包括后来回滚的工作。`reset_session_stats` 返回重置前快照后清零该条目；后端退出全部清空。每次重新检查 SELECT 权限，不是持久审计或全局总数，不含文档值/私有名称。不启用计划缓存，仍能看到 prepares。
+
+复合 `p_spec` 为声明式规格：`keys`（1–8 项）、`include`（仅 id/业务列）、`unique=false`。每个键含 `column` 或精确类型化 `path`；路径 `kind` 默认为 jsonb，也可选 text/numeric/boolean。`collation` 仅适用于 text/可排序业务列；`order` 为 ASC/DESC；`nulls` 为 FIRST/LAST。默认排序遵循 PostgreSQL；UNIQUE 使用原生 NULLS DISTINCT。总索引属性上限 32。类型化路径有登记的类型 guard。分区 UNIQUE 必须包含 id 键。普通创建在一个事务内建索引并登记；并发 DDL 输出单条语句，包括父索引、并发叶索引、挂接和登记。生成类型化并发计划前先声明 guard。登记核验表达式树、collation、方向/NULLS、INCLUDE、唯一性、默认 opclass、有效性和关系身份。受保护 DDL 拒绝漂移，允许删索引并删除登记；删除索引保留类型 guard。manifest 显式选择 `compound_indexes`。不接受任意 SQL、部分谓词或 GIN profile。
+
+`import_rows` 接受 0–128 个逻辑行、至多 8 MiB 服务器 JSONB 文本，以单条语句插入批次，遵循原生唯一性、类型和约束。它是安装者 API，不是应用 upsert API。CLI 每批至多 128 行、客户端目标 4 MiB，全部批次及目标创建处于同一事务，并对同一文件描述符/checksum 校验两次。manifest 格式保持 2，接受 0.3.0/0.4.0 输入。显式复制复合索引使用经过校验的规格。

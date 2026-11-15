@@ -22,6 +22,7 @@ upgrade = (parts / 'upgrade-preflight.sql').read_text()
 data_entries = {
     '_view_write', 'set_field', 'set_fields', 'increment_field', 'delete_field',
     'get_field', 'find_ids', 'row_revision', 'set_fields_if_revision', 'apply_patch',
+    'update_rows', 'explain_update', 'session_stats', 'reset_session_stats',
     'merge_patch', 'upsert_document', 'find_ids_range', 'export_rows', 'export_manifest', 'migration_plan', 'migrate_layout',
 }
 admin_entries = {
@@ -31,6 +32,7 @@ admin_entries = {
     'create_path_index', 'grant_access', 'enable_rls', 'set_policy', 'drop_policy',
     'create_partitioned_table', 'create_partition', 'attach_partition', 'prepare_replica', 'replication_status', 'takeover_replica',
     'detach_partition', 'partition_index_ddl', 'fence_writes', 'prepare_online_migration', 'migration_status', 'abort_migration', 'mark_migration_state', 'complete_migration', 'import_manifest', 'import_row',
+    'create_compound_index', 'compound_index_ddl', 'register_compound_index', 'drop_compound_index', 'import_rows',
     'reinitialize_table', 'replication_manifest', 'replication_ddl', 'prepare_replica_manifest', 'register_replica_subscription', 'stop_replica', 'declare_path_type', 'register_path_index',
 }
 function = re.compile(
@@ -70,6 +72,15 @@ outputs = {
     'pg_splitjson--0.2.0--0.3.0.sql': header +
         "\\echo Use \"ALTER EXTENSION pg_splitjson UPDATE TO '0.3.0'\" to load this file. \\quit\n" + feature_sql,
 }
+# Append 0.4.0 without changing the official 0.1.0/0.2.0/0.3.0 scripts.
+next_parts = root / 'sql' / 'parts-0.4.0'
+if next_parts.exists():
+    next_sql = ''.join(function.sub(entry_function, (next_parts / name).read_text()) + '\n' for name in
+                       ('catalog.sql','writes.sql','diagnostics.sql','indexes.sql','portability.sql','lifecycle.sql','grants.sql'))
+    next_sql += (next_parts / 'finalize.sql').read_text()
+    outputs['pg_splitjson--0.4.0.sql'] = outputs['pg_splitjson--0.3.0.sql'] + '\n' + next_sql
+    outputs['pg_splitjson--0.3.0--0.4.0.sql'] = header + \
+        "\\echo Use \"ALTER EXTENSION pg_splitjson UPDATE TO '0.4.0'\" to load this file. \\quit\n" + next_sql
 for name, content in outputs.items():
     path = root / 'sql' / name
     if args.check:

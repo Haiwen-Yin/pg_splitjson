@@ -29,7 +29,7 @@ def fails(db,sql,state):
     raise AssertionError('expected '+state)
 
 
-def equal(source,target,a,b): return runner.logical_rows(source,a)==runner.logical_rows(target,b)
+def equal(source,target,a,b): return runner.equal_streams(runner.logical_rows(source,a),runner.logical_rows(target,b))
 
 
 with Connection() as source,Connection(target_conninfo) as target,Connection() as writer:

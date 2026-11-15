@@ -2,6 +2,17 @@
 
 **English** | [简体中文](CHANGELOG.zh-CN.md) · [Documentation](docs/README.md)
 
+## 0.4.0
+
+Performance measurement and scale release for PostgreSQL 18.6/Linux x86_64.
+
+- Atomic multi-ID `update_rows`, ordered row locking, conditional revisions and one write per changed row; native parameters for common hot writes with fresh caller-aware planning.
+- Read-only routing explanations and default-off, role-isolated session execution counters with a 128-entry bound.
+- Structured compound B-trees with guarded hot keys, business columns, INCLUDE and concurrent partition index plans.
+- Exact-number streamed JSONL and cutover comparison, atomic batched import, bounded complete-transaction WAL spill, exclusive runner leases and journalled replication recovery/cleanup.
+- Corrected latency parser, equivalent-index repeated 0.3.0/0.4.0 measurements and explicit throughput/WAL trade-offs; historical percentiles remain withdrawn.
+- Transactional 0.3.0 → 0.4.0 upgrade, preserved old API OIDs/ACLs and cold v1/v2 bytes, explicit grants for new APIs, paired docs and remote isolated validation.
+
 ## 0.3.0
 
 Production extension release for PostgreSQL 18.6.

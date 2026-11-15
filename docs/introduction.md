@@ -10,7 +10,7 @@
 | Short name | PG SplitJSON |
 | Chinese description | PostgreSQL JSON 分离存储扩展 |
 | Extension identifier | `pg_splitjson` |
-| Extension version | `0.3.0` |
+| Extension version | `0.4.0` |
 | License | [Apache License 2.0](../LICENSE) (`Apache-2.0`) |
 | Target / verified PostgreSQL | 18 / 18.6 |
 | Public API schema | `splitjson` |
@@ -39,19 +39,21 @@ Yin Haiwen's [article on frequent JSON updates](https://blog.csdn.net/yhw1809/ar
 
 The [design and workload guide](design-rationale.md) connects this idea to product/SKU, order, inventory and logistics scenarios, and explains path selection, query/index costs and vacuum observation. Cold reuse improves write behavior while MVCC and same-row lock contention remain.
 
-## Capabilities in 0.3.0
+## Capabilities in 0.4.0
 
 | Area | Capability |
 | --- | --- |
-| Updates | Single-field updates, one-write batches and atomic numeric increments |
+| Updates | Single-field updates, atomic multi-ID batches with one write per changed row and atomic numeric increments |
 | Business tables | id/doc view, up to 64 typed business columns and snapshot migration |
 | Arrays | Native array operations, hot subtrees and typed fixed-position slots |
-| Queries | Direct reads, JSONB equality search, JSONB/text indexes and automatic exact-path SELECT rewriting |
+| Queries | Direct reads, JSONB equality search, JSONB/text/typed compound indexes and automatic exact-path SELECT rewriting |
 | Correctness | Missing vs JSON null, row locks, stale view DML detection and permission checks |
 | Validation | PostgreSQL 18.6 semantics, concurrency, index plans, cold TOAST reuse and whole-database dump/restore |
 
 ## Scope and evidence
 
-Version 0.3.0 keeps PostgreSQL's heap, MVCC, WAL and TOAST mechanisms and adds caller-aware RLS, id-only HASH/RANGE storage, revision tokens, upsert/Patch/Merge Patch, typed indexes and range helpers, snapshot portability, online WAL migration, same-layout logical replication and recovery epoch initialization. Existing exact hot updates reuse the cold TOAST value; complete reads reconstruct the document. The [validation report](validation-030.md) records the final PG18.6 labs and workload-specific measurements.
+Version 0.4.0 keeps PostgreSQL's heap, MVCC, WAL and TOAST mechanisms and retains caller-aware RLS, id-only HASH/RANGE storage, revision tokens, upsert/Patch/Merge Patch, typed indexes and range helpers, snapshot portability, online WAL migration, same-layout logical replication and recovery epoch initialization. Existing exact hot updates reuse the cold TOAST value; complete reads reconstruct the document. The [validation report](validation-040.md) records the final PG18.6 labs; workload-specific measurements are in the [benchmark report](benchmark-040.md).
 
 The release supports nested object paths and fixed array indexes, native operation semantics, explicit text collation and safe exact-path query rewriting. Dynamic wildcards, cross-layout automatic logical reassembly, view `ON CONFLICT`, non-id partition keys and general duality views remain outside scope. For installation and examples, see the [README](../README.md); for exact signatures, see the [API reference](api-reference.md).
+
+0.4.0 extends the same storage model with atomic multi-ID updates, advisory diagnostics, compound B-trees and bounded, recoverable data tools. It keeps caller permissions, native MVCC and cold TOAST reuse; see the [implementation contract](release-contract-040.md) and [measured validation](validation-040.md).

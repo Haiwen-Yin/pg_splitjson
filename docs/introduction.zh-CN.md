@@ -10,7 +10,7 @@
 | 简称 | PG SplitJSON |
 | 中文说明名称 | PostgreSQL JSON 分离存储扩展 |
 | 扩展标识 | `pg_splitjson` |
-| 扩展版本 | `0.3.0` |
+| 扩展版本 | `0.4.0` |
 | 许可证 | [Apache License 2.0](../LICENSE)（`Apache-2.0`） |
 | 目标 / 已验证 PostgreSQL | 18 / 18.6 |
 | 公共 API schema | `splitjson` |
@@ -39,23 +39,21 @@ PG SplitJSON 还提供普通 bigint/JSONB 表的快照数据迁移、热字段�
 
 [设计与场景指南](design-rationale.zh-CN.md)将这一思路对应到商品/SKU、订单、背包和物流场景，并解释路径选择、查询/索引成本和 vacuum 观察。复用冷值改善写入行为，MVCC 和同一行的锁竞争仍然存在。
 
-## 0.3.0 能力
+## 0.4.0 能力
 
 | 方向 | 能力 |
 | --- | --- |
-| 更新 | 单字段更新、一次写入的批量更新、原子 numeric 增量 |
+| 更新 | 单字段更新、每变化行单写的多 ID 原子批次、原子 numeric 增量 |
 | 业务表 | id/doc 视图、最多 64 个类型化业务列、快照数据迁移 |
 | 数组 | 原生数组操作、热子树和 typed 固定位置槽 |
-| 查询 | 直接读取、JSONB 等值搜索、JSONB/文本索引和精确路径 SELECT 自动改写 |
+| 查询 | 直接读取、JSONB 等值搜索、JSONB/文本/类型化复合索引和精确路径 SELECT 自动改写 |
 | 正确性 | 区分缺失与 JSON null、行锁、视图旧值冲突检测、权限检查 |
 | 验证 | PostgreSQL 18.6 语义、并发、索引计划、冷 TOAST 复用和整库备份恢复 |
 
 ## 适用边界与证据
 
-0.3.0 采用受管视图和专用 API，提供内部封装格式，不替换 PostgreSQL 的 JSONB 存储格式。PG 仍会创建新行版本；主要优化是复用大型不变冷值的 TOAST 存储。完整文档读取需要重组，规划前加载模块后，支持的常量热路径 SELECT 提取可自动使用热列和匹配索引。本版本增加正式 0.1.0 升级、最小权限授权、映射检查、DDL 控制、运维辅助函数和恢复流程。
+0.4.0 保留 PostgreSQL 的 heap、MVCC、WAL 和 TOAST 机制，以及调用者感知的 RLS、仅按 id 的 HASH/RANGE 存储、版本令牌、upsert/Patch/Merge Patch、类型化索引/范围辅助、快照数据迁移、在线 WAL 迁移、同布局逻辑复制和恢复代际初始化。现有精确热更新复用 cold TOAST，完整读取仍需重组文档。[验证报告](validation-040.zh-CN.md)记录最终 PG18.6 实验，具体负载测量见[基准报告](benchmark-040.zh-CN.md)。
 
-路径支持多级对象和固定数组下标，操作路径遵循包括负下标的原生数组语义。数字文本提取路径和涉及标量的末端 ->0 保留原生表达式。不支持动态通配。快照迁移复制数据与列类型并保留源表；约束、默认值、权限和策略只有在声明式计划中选择后才应用。在线 WAL 迁移和同布局逻辑复制提供显式同步与接管流程。不支持动态热路径通配、视图 `ON CONFLICT` 和跨布局逻辑重组。
+本版支持多级对象路径与固定数组下标、原生操作语义、显式文本 collation 及安全的精确路径查询改写。动态通配、跨布局自动逻辑重组、视图 `ON CONFLICT`、非 id 分区键和通用 duality view 不在范围内。安装示例见 [README](../README.zh-CN.md)，精确签名见 [API 参考](api-reference.zh-CN.md)。
 
-独立 PG18.6 实验中，对约 256 KiB 文档执行 300 次更新，原生 JSONB 和 PG SplitJSON 的 WAL 分别为 **86,795,752 和 64,144 字节**，耗时分别为 **671.824 和 82.799 ms**。这些是特定载荷的测试结果，不是生产吞吐保证；实验条件、原始证据和测量限制见[验证报告](validation.zh-CN.md)。
-
-安装和示例见 [README](../README.zh-CN.md)，精确行为约定见 [API 参考](api-reference.zh-CN.md)。
+0.4.0 在同一存储模型上增加多 ID 原子更新、建议性诊断、复合 B-tree 和有界可恢复数据工具，保留调用者权限、原生 MVCC 与 cold TOAST 复用。见[实施契约](release-contract-040.zh-CN.md)和[实测验证](validation-040.zh-CN.md)。

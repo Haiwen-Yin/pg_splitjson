@@ -1,8 +1,8 @@
-# PG SplitJSON 0.3.0 support matrix
+# PG SplitJSON 0.4.0 support matrix
 
 **English** | [简体中文](support-matrix.zh-CN.md) · [Documentation](README.md)
 
-Release support matrix for PostgreSQL 18.6/Linux x86_64. See [validation-030](validation-030.md) for the final isolated lab evidence.
+Release support matrix for PostgreSQL 18.6/Linux x86_64. See [validation-040](validation-040.md) for the final isolated lab evidence.
 
 | Area | Supported / verified | Boundary |
 | --- | --- | --- |
@@ -17,7 +17,22 @@ Release support matrix for PostgreSQL 18.6/Linux x86_64. See [validation-030](va
 | Security | Native caller-aware storage RLS lifecycle, COPY, role grants, security barriers and private ACL checks | Policy expressions are deliberately restricted; installer owns policy DDL |
 | Relations | Business views over private heap or id-only HASH/RANGE parents; typed business columns; per-leaf indexes | No other partition keys, subpartitioning or view `ON CONFLICT` |
 | Online migration | Snapshot/WAL runner, unchanged-TOAST reconstruction, atomic progress, crash/resume, WAL-loss detection, final fence and abort | Application traffic switch remains explicit; source is retained/fenced |
-| Logical replication | Same-layout PG18.6/0.3.0 native storage publication/subscription, worker status, pause/resume and verified takeover | No cross-layout reassembly, implicit DDL/ACL/policy copy or multi-primary |
+| Logical replication | Same-layout PG18.6/0.4.0 native storage publication/subscription, worker status, pause/resume and verified takeover | No cross-layout reassembly, implicit DDL/ACL/policy copy or multi-primary |
 | API integration | Dedicated API contract with production runbook and paired docs | Full ORM transparency and general Oracle-style duality views are out of scope |
 
 All performance numbers are workload-specific evidence. Validate latency, WAL, lock waits, index cost, vacuum and bloat on the target workload.
+
+## 0.4.0 additions
+
+| Capability | Supported | Boundary |
+| --- | --- | --- |
+| Atomic multi-ID writes | 0–1000 distinct IDs, set/increment, revisions, one write per changed row | 16 MiB request, 64 operations/8 MiB per row, one relation, no insert/ID move |
+| Route diagnostics | Read-only hot-only/repack/unknown, MVCC/RLS, no cold reads | Advisory; value-dependent fallback checks wait until execution |
+| Session counters | Off by default, backend/role/view LRU, 128 entries | Nontransactional attempts, no shared/durable audit |
+| Compound B-tree | 1–8 keys, id/business/exact hot paths, ordering/collation, INCLUDE, concurrent parent/leaves | 32 total attributes; native partition UNIQUE rule, no arbitrary SQL/partial/GIN |
+| Bounded portability | Single-row libpq, exact numbers, transactional 128-row import batches | One native serialized row must fit; default row 8 MiB, SQL batch 8 MiB |
+| Bounded online replay | 4096 changes plus complete transaction per peek, 1 MiB client buffer/private spill | Default source-transaction cap 1 GiB, work_mem 4 MiB, server temp cap 1 GiB |
+| Lifecycle recovery | Exclusive backend leases, journalled setup, recover/detach | Live expired runner cannot be stolen; ambiguous slot requires explicit adoption |
+| Exact takeover | Ordered full JSON/typed-value comparison after fence/LSN/worker stop | Same layout; failed compare retains source fence |
+
+The [implementation contract](release-contract-040.md) is the detailed limits/permissions source. The [0.4.0 validation](validation-040.md) identifies tested evidence. More indexes and larger batches can increase WAL and tail latency; no workload-independent speedup is claimed.

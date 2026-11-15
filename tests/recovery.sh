@@ -106,6 +106,8 @@ CREATE EXTENSION pg_splitjson;
 SELECT splitjson.create_table('public.recovery_docs','[["hot"]]');
 INSERT INTO recovery_docs VALUES (1,'{"hot":{"value":1},"cold":"before"}');
 SELECT splitjson.set_field('recovery_docs',1,ARRAY['hot','value'],'2');
+SELECT splitjson.create_compound_index('recovery_docs','recovery_hot_compound','{"keys":[{"path":["hot"]},{"column":"id"}]}');
+SELECT * FROM splitjson.update_rows('recovery_docs','[{"id":1,"operations":[{"op":"set","path":["hot","value"],"value":3}]}]');
 CREATE ROLE recovery_actor;
 SELECT splitjson.create_partitioned_table('public.recovery_part','[["n"]]','{"tenant":"name"}','{"strategy":"hash","modulus":2}');
 INSERT INTO recovery_part VALUES(1,'{"n":1,"cold":"recover"}','recovery_actor');
@@ -119,7 +121,7 @@ SQL
 export PGHOST="$primary_socket" PGPORT="$primary_port" PGUSER="$run_as" PGDATABASE="$db"
 run_pg "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f - >"$root/crash-writer.log" 2>&1 <<'SQL' &
 BEGIN;
-SELECT splitjson.set_field('recovery_docs',1,ARRAY['hot','value'],'99');
+SELECT * FROM splitjson.update_rows('recovery_docs','[{"id":1,"operations":[{"op":"set","path":["hot","value"],"value":99}]}]');
 INSERT INTO recovery_docs VALUES (2,'{"hot":2,"cold":"uncommitted"}');
 SELECT pg_sleep(30);
 COMMIT;
@@ -131,8 +133,9 @@ wait "$writer" || true
 run_pg "$pgbin/pg_ctl" -D "$primary_data" -l "$root/crash-restart.log" \
     -o "-k $primary_socket -p $primary_port -c listen_addresses='' -c session_preload_libraries=pg_splitjson" -w start >"$root/crash-start.log" 2>&1
 primary_psql <<'SQL'
-SELECT assert_true((SELECT doc->'hot'->'value'='2' AND doc->'cold'='"before"' FROM recovery_docs WHERE id=1),
+SELECT assert_true((SELECT doc->'hot'->'value'='3' AND doc->'cold'='"before"' FROM recovery_docs WHERE id=1),
                    'committed state survives immediate crash recovery');
+SELECT assert_true((SELECT count(*)=1 FROM splitjson._compound_indexes WHERE view_name='public.recovery_docs'), 'compound index registration survives immediate crash');
 SELECT assert_true(NOT EXISTS (SELECT 1 FROM recovery_docs WHERE id=2),
                    'uncommitted row is absent after immediate crash recovery');
 SELECT splitjson.reinitialize_table('recovery_docs','recovery');
@@ -181,6 +184,8 @@ SELECT assert_true((SELECT doc->'hot'='10' FROM recovery_docs WHERE id=10), 'PIT
 SELECT splitjson.reinitialize_table('recovery_docs','recovery');
 SELECT splitjson.reinitialize_table('recovery_part','recovery');
 SELECT assert_true(splitjson.row_revision('recovery_docs',1)<>doc_token AND splitjson.row_revision('recovery_part',1)<>part_token,'PITR rejects pre-recovery token epochs') FROM recovery_tokens;
+SELECT * FROM splitjson.update_rows('recovery_docs','[{"id":10,"operations":[{"op":"set","path":["hot"],"value":12}]}]');
+SELECT assert_true((SELECT doc->'hot'='12' FROM recovery_docs WHERE id=10),'PITR retains multi-row API and compound index write checks');
 SET ROLE recovery_actor;
 SELECT assert_true(splitjson.increment_field('recovery_part',1,ARRAY['n'])=2,'PITR preserves native RLS/partition/index and allows a local actor hot write');
 RESET ROLE;
@@ -212,7 +217,7 @@ SELECT assert_true(splitjson.increment_field('recovery_part',1,ARRAY['n'])=2,'pr
 RESET ROLE;
 SELECT splitjson.check_all(true);
 SQL
-secondary_psql "$standby_socket" "$standby_port" "$db" -c "SELECT splitjson.set_field('recovery_docs',20,ARRAY['hot'],'21')" >/dev/null
+secondary_psql "$standby_socket" "$standby_port" "$db" -c "SELECT * FROM splitjson.update_rows('recovery_docs','[{\"id\":20,\"operations\":[{\"op\":\"set\",\"path\":[\"hot\"],\"value\":21}]}]')" >/dev/null
 secondary_psql "$standby_socket" "$standby_port" "$db" -c \
     "SELECT assert_true((SELECT doc->'hot'='21' FROM recovery_docs WHERE id=20),'promoted standby accepts split JSON writes')"
 stop_cluster "$standby_data" "$root/standby-promoted-stop.log"

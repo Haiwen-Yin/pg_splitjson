@@ -535,6 +535,54 @@ resolve_extraction(RewriteContext *context, Extraction *out, int *slot)
     return NULL;
 }
 
+static Node *registered_index_expression(Managed *managed,int slot,Oid type,Oid collation);
+
+/* Project a guarded builtin cast inside the canonical non-RLS view. Returning
+ * a typed Var lets native B-tree pathkeys satisfy compound ORDER BY without
+ * moving user expressions or weakening a security barrier. */
+static Node *
+typed_projection(Node *node,RewriteContext *context)
+{
+    Node *extract=node;
+    Oid type=exprType(node);
+    Extraction out={0};
+    Managed *managed;
+    int slot;
+    Node *expression;
+    JsonbValue *path;
+    TargetEntry *target=NULL;
+    ListCell *lc;
+    Var *result;
+    if (type!=NUMERICOID && type!=BOOLOID && type!=TEXTOID) return NULL;
+    if (IsA(extract,CollateExpr)) extract=(Node *)((CollateExpr *)extract)->arg;
+    if (type!=TEXTOID)
+    {
+        if (!IsA(extract,CoerceViaIO) || ((CoerceViaIO *)extract)->resulttype!=type) return NULL;
+        extract=(Node *)((CoerceViaIO *)extract)->arg;
+    }
+    if (!extract_path(extract,&out) || !out.as_text || out.depth==0 ||
+        (managed=resolve_extraction(context,&out,&slot))==NULL || managed->row_security) return NULL;
+    path=getIthJsonbValueFromContainer(&managed->paths->root,slot);
+    if (JsonContainerSize(path->val.binary.data)!=out.depth) return NULL;
+    expression=registered_index_expression(managed,slot,type,exprCollation(node));
+    if (!expression) return NULL;
+    foreach(lc,managed->query->targetList)
+    {
+        TargetEntry *candidate=lfirst_node(TargetEntry,lc);
+        if (!candidate->resjunk && equal(candidate->expr,expression)) { target=candidate;break; }
+    }
+    if (!target)
+    {
+        int resno=list_length(managed->query->targetList)+1;
+        target=makeTargetEntry((Expr *)expression,resno,pstrdup("__splitjson_typed"),false);
+        managed->query->targetList=lappend(managed->query->targetList,target);
+        managed->rte->eref->colnames=lappend(managed->rte->eref->colnames,makeString(pstrdup("__splitjson_typed")));
+    }
+    result=makeVar(managed->outer_varno,target->resno,type,exprTypmod(expression),exprCollation(expression),0);
+    result->varnullingrels=bms_copy(out.base->varnullingrels);
+    return (Node *)result;
+}
+
 static Node *
 rewrite_expression(Node *node, RewriteContext *context)
 {
@@ -546,6 +594,11 @@ rewrite_expression(Node *node, RewriteContext *context)
         return NULL;
     if (IsA(node, Query))
         return (Node *) rewrite_query((Query *) node, context->restore_oid);
+    if (IsA(node,OpExpr) || IsA(node,CoerceViaIO) || IsA(node,CollateExpr))
+    {
+        Node *typed=typed_projection(node,context);
+        if (typed) return typed;
+    }
     if (extract_path(node, &out) && out.depth > 0 &&
         (managed = resolve_extraction(context, &out, &slot)) != NULL)
     {
@@ -570,13 +623,16 @@ registered_index_expression(Managed *managed, int slot, Oid type, Oid collation)
     Oid saved_user;
     int saved_context;
     bool saved_check=checking_registration;
-    Oid types[3]={OIDOID,JSONBOID,TEXTOID};
+    Oid types[4]={OIDOID,JSONBOID,TEXTOID,INT4OID};
     JsonbValue *path=getIthJsonbValueFromContainer(&managed->paths->root,slot);
-    Datum values[3]={ObjectIdGetDatum(managed->storage),JsonbPGetDatum(JsonbValueToJsonb(path)),
-        CStringGetTextDatum(type==NUMERICOID ? "numeric" : type==BOOLOID ? "boolean" : "text")};
+    Datum values[4]={ObjectIdGetDatum(managed->storage),JsonbPGetDatum(JsonbValueToJsonb(path)),
+        CStringGetTextDatum(type==NUMERICOID ? "numeric" : type==BOOLOID ? "boolean" : "text"),Int32GetDatum(slot+1)};
     MemoryContext output=CurrentMemoryContext;
     Node *result=NULL;
 
+    /* A current shared library can serve a database still on 0.1/0.2 SQL. */
+    if (!OidIsValid(get_relname_relid("_path_indexes",get_namespace_oid("splitjson",true))))
+        return NULL;
     GetUserIdAndSecContext(&saved_user,&saved_context);
     PG_TRY();
     {
@@ -585,14 +641,30 @@ registered_index_expression(Managed *managed, int slot, Oid type, Oid collation)
         checking_registration=true;
         SetUserIdAndSecContext(owner,saved_context|SECURITY_LOCAL_USERID_CHANGE);
         if (SPI_connect()!=SPI_OK_CONNECT) elog(ERROR,"SPI_connect failed");
-        if (SPI_execute_with_args(
-            "SELECT i.expression FROM splitjson._path_indexes i JOIN splitjson._tables m USING(view_name) "
-            "JOIN pg_index x ON x.indexrelid=to_regclass(i.index_name) "
-            "WHERE to_regclass(m.storage_name)=$1 AND i.path=$2 AND i.kind=$3 AND x.indisvalid AND x.indisready "
-            "AND ($3='text' OR EXISTS(SELECT 1 FROM splitjson._slot_types t JOIN pg_constraint c "
-            "ON c.conrelid=$1 AND c.conname=t.guard_name WHERE t.view_name=m.view_name AND t.path=$2 "
-            "AND t.kind=$3 AND c.convalidated AND pg_get_constraintdef(c.oid,true)=t.definition))",
-            3,types,values,NULL,true,0)!=SPI_OK_SELECT) elog(ERROR,"typed index lookup failed");
+        {
+            StringInfoData lookup;
+            bool compound=OidIsValid(get_relname_relid("_compound_indexes",get_namespace_oid("splitjson",false)));
+            initStringInfo(&lookup);
+            appendStringInfoString(&lookup,
+                "SELECT i.expression FROM splitjson._path_indexes i JOIN splitjson._tables m USING(view_name) "
+                "JOIN pg_index x ON x.indexrelid=to_regclass(i.index_name) "
+                "WHERE to_regclass(m.storage_name)=$1 AND i.path=$2 AND i.kind=$3 AND x.indisvalid AND x.indisready "
+                "AND ($3='text' OR EXISTS(SELECT 1 FROM splitjson._slot_types t JOIN pg_constraint c "
+                "ON c.conrelid=$1 AND c.conname=t.guard_name WHERE t.view_name=m.view_name AND t.path=$2 "
+                "AND t.kind=$3 AND c.convalidated AND pg_get_constraintdef(c.oid,true)=t.definition))");
+            if (compound) appendStringInfoString(&lookup,
+                " UNION ALL SELECT splitjson._index_expression($4,$3,(k->>'collation')::name) "
+                "FROM splitjson._compound_indexes i JOIN splitjson._tables m USING(view_name) "
+                "JOIN pg_index x ON x.indexrelid=to_regclass(i.index_name) "
+                "CROSS JOIN LATERAL jsonb_array_elements(i.spec->'keys') k "
+                "WHERE to_regclass(m.storage_name)=$1 AND k->'path'=$2 AND coalesce(k->>'kind','jsonb')=$3 "
+                "AND x.indisvalid AND x.indisready AND pg_get_indexdef(x.indexrelid)=i.definition "
+                "AND ($3='text' OR EXISTS(SELECT 1 FROM splitjson._slot_types t JOIN pg_constraint c "
+                "ON c.conrelid=$1 AND c.conname=t.guard_name WHERE t.view_name=m.view_name AND t.path=$2 "
+                "AND t.kind=$3 AND c.convalidated AND pg_get_constraintdef(c.oid,true)=t.definition))");
+            if (SPI_execute_with_args(lookup.data,compound ? 4:3,types,values,NULL,true,0)!=SPI_OK_SELECT)
+                elog(ERROR,"typed index lookup failed");
+        }
         if (SPI_processed>0)
         {
             uint64 i;
@@ -772,6 +844,62 @@ rewrite_qual(Node *node, RewriteContext *context)
     return rewrite_expression(node, context);
 }
 
+/* A native ORDER BY inside a single canonical, non-RLS view allows the
+ * subquery planner to choose ordered compound index paths. Keep the outer
+ * ORDER BY/LIMIT; no row restriction or user expression crosses the barrier. */
+static void
+push_registered_order(RewriteContext *context)
+{
+    Query *query=context->query;
+    Managed *managed;
+    RangeTblRef *ref;
+    List *sorts=NIL;
+    List *targets=NIL;
+    ListCell *lc,*lc2;
+    int nextref;
+    if (list_length(context->managed)!=1 || query->sortClause==NIL ||
+        query->hasAggs || query->hasWindowFuncs || query->groupClause || query->distinctClause ||
+        query->havingQual || query->setOperations || !query->jointree || list_length(query->jointree->fromlist)!=1)
+        return;
+    managed=linitial(context->managed);
+    if (managed->row_security || !IsA(linitial(query->jointree->fromlist),RangeTblRef)) return;
+    ref=linitial_node(RangeTblRef,query->jointree->fromlist);
+    if (ref->rtindex!=managed->outer_varno || managed->query->sortClause!=NIL) return;
+    nextref=list_length(managed->query->targetList)+1;
+    foreach(lc,query->sortClause)
+    {
+        SortGroupClause *sort=lfirst_node(SortGroupClause,lc);
+        TargetEntry *outer=NULL,*inner;
+        ListCell *tl;
+        Node *expression;
+        Var *var;
+        foreach(tl,query->targetList)
+        {
+            TargetEntry *candidate=lfirst_node(TargetEntry,tl);
+            if (candidate->ressortgroupref==sort->tleSortGroupRef) { outer=candidate;break; }
+        }
+        if (!outer || get_func_namespace(get_opcode(sort->sortop))!=PG_CATALOG_NAMESPACE ||
+            get_func_namespace(get_opcode(sort->eqop))!=PG_CATALOG_NAMESPACE) return;
+        expression=rewrite_expression((Node *)outer->expr,context);
+        if (!IsA(expression,Var)) return;
+        var=(Var *)expression;
+        if (var->varno!=managed->outer_varno || var->varlevelsup || var->varnullingrels || var->varattno<1 || var->varattno>list_length(managed->query->targetList)) return;
+        inner=list_nth_node(TargetEntry,managed->query->targetList,var->varattno-1);
+        /* Ordinary business/id Vars and proven registered typed projections
+         * only; never arbitrary functions from application ORDER BY. */
+        if (!IsA(inner->expr,Var) && strcmp(inner->resname,"__splitjson_typed")!=0) return;
+        targets=lappend(targets,inner);sorts=lappend(sorts,copyObject(sort));
+    }
+    forboth(lc,sorts,lc2,targets)
+    {
+        SortGroupClause *sort=lfirst_node(SortGroupClause,lc);
+        TargetEntry *target=lfirst_node(TargetEntry,lc2);
+        if (!target->ressortgroupref) target->ressortgroupref=nextref++;
+        sort->tleSortGroupRef=target->ressortgroupref;
+    }
+    managed->query->sortClause=sorts;
+}
+
 static Query *
 rewrite_query(Query *query, Oid restore_oid)
 {
@@ -803,6 +931,7 @@ rewrite_query(Query *query, Oid restore_oid)
     }
     if (context.managed != NIL && query->jointree)
         query->jointree->quals = rewrite_qual(query->jointree->quals, &context);
+    push_registered_order(&context);
     return query_tree_mutator(query, rewrite_expression, &context, QTW_IGNORE_RT_SUBQUERIES);
 }
 

@@ -39,6 +39,14 @@ _fname = _declare("PQfname", c.c_char_p, [c.c_void_p, c.c_int])
 _isnull = _declare("PQgetisnull", c.c_int, [c.c_void_p, c.c_int, c.c_int])
 _value = _declare("PQgetvalue", c.c_char_p, [c.c_void_p, c.c_int, c.c_int])
 
+_sendparams = _declare("PQsendQueryParams", c.c_int, [c.c_void_p,c.c_char_p,c.c_int,c.c_void_p,c.POINTER(c.c_char_p),c.c_void_p,c.c_void_p,c.c_int])
+_single = _declare("PQsetSingleRowMode", c.c_int, [c.c_void_p])
+_getresult = _declare("PQgetResult", c.c_void_p, [c.c_void_p])
+_length = _declare("PQgetlength", c.c_int, [c.c_void_p,c.c_int,c.c_int])
+_getcancel = _declare("PQgetCancel", c.c_void_p, [c.c_void_p])
+_cancel = _declare("PQcancel", c.c_int, [c.c_void_p,c.c_char_p,c.c_int])
+_freecancel = _declare("PQfreeCancel", None, [c.c_void_p])
+
 
 class Connection:
     def __init__(self, conninfo=""):
@@ -78,6 +86,47 @@ class Connection:
                                     for col in range(len(names))])) for row in range(_ntuples(result))]
         finally:
             _clear(result)
+
+    def iterate(self, sql, params=(), max_row_bytes=8*1024*1024):
+        """One PGresult row at a time. Always drain/cancel on early exit.
+
+        The wire/libpq boundary is one native row (which PostgreSQL must first
+        serialize). The size limit rejects a result before copying it into
+        Python. No SRF materializing a complete relation is used by callers.
+        Do not issue another command on this connection until closed/drained.
+        """
+        if not 1<=max_row_bytes<=64*1024*1024: raise ValueError('invalid row byte limit')
+        encoded=[None if v is None else str(v).encode() for v in params]
+        values=(c.c_char_p*len(encoded))(*encoded)
+        if not _sendparams(self._connection,sql.encode(),len(encoded),None,values,None,None,0) or not _single(self._connection):
+            raise DatabaseError(None,'cannot start single-row query')
+        complete=False
+        try:
+            while True:
+                result=_getresult(self._connection)
+                if not result:
+                    complete=True; break
+                try:
+                    status=_resultstatus(result)
+                    if status not in (1,2,9):
+                        state=_errorfield(result,ord('C'))
+                        raise DatabaseError(state.decode() if state else None,'stream operation failed')
+                    if status==9:
+                        fields=_nfields(result)
+                        if sum(_length(result,0,i) for i in range(fields))>max_row_bytes:
+                            raise ValueError('stream row exceeds configured byte limit')
+                        yield {_fname(result,i).decode():None if _isnull(result,0,i) else _value(result,0,i).decode() for i in range(fields)}
+                finally: _clear(result)
+        finally:
+            if not complete and self._connection:
+                handle=_getcancel(self._connection)
+                if handle:
+                    try: _cancel(handle,c.create_string_buffer(256),256)
+                    finally: _freecancel(handle)
+                while True:
+                    result=_getresult(self._connection)
+                    if not result: break
+                    _clear(result)
 
 
 def identifier(name):

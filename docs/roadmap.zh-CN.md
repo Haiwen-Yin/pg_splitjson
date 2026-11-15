@@ -1,8 +1,8 @@
-# 0.3.0 数组与自动查询改写
+# 0.4.0 数组与自动查询改写
 
 [English](roadmap.md) | **简体中文** · [文档目录](README.zh-CN.md)
 
-**PG SplitJSON 0.3.0 已实现数组操作、固定数组热槽和精确路径 SELECT 自动改写。** 本文替代之前的实施计划。通用 duality view 不属于项目范围。
+**PG SplitJSON 0.4.0 已实现数组操作、固定数组热槽和精确路径 SELECT 自动改写。** 本文替代之前的实施计划。通用 duality view 不属于项目范围。
 
 ## 选择数组更新单元
 
@@ -45,7 +45,7 @@ SET splitjson.enable_query_rewrite=off;
 SET splitjson.enable_query_rewrite=on;
 ```
 
-开关使缓存计划失效。模块保留前一个 planner hook，在当前数据库中解析限定函数/类型标识，扩展不存在时安全委托普通规划器。不通过 SPI 查询元数据，也不保留可能陈旧的槽缓存。
+开关使缓存计划失效。模块保留前一个 planner hook，在当前数据库中解析限定函数/类型标识，扩展不存在时安全委托普通规划器。规划时通过 SPI 读取当前元数据，不保留槽/元数据缓存。
 
 ## 支持的查询形式与索引
 
@@ -83,6 +83,8 @@ get_field 与 find_ids 不依赖 planner hook。数字搜索路径在 typed 候�
 
 [验证报告](validation.zh-CN.md)覆盖 338 组原生数组对照、固定位置位移、标量与混合形状回退、批量单写、并发增量、真实计划、generic PREPARE、GUC/索引失效、外连接、仅视图权限、cold 指针/分块复用和备份恢复。测试见 [arrays_rewrite.sql](../tests/arrays_rewrite.sql)、[physical.sql](../tests/physical.sql)、[concurrency.sh](../tests/concurrency.sh)及 [restore.sql](../tests/restore.sql)。
 
-更早未发布构建也沿用 0.1.0 版本号。迁移应使用新安装及逻辑导出/导入；正式 0.1.0 到 0.3.0 脚本只接受规范目录。不覆盖已加载的库，也不要为改动布局假设可升级。当前行为由 [OpenSpec](../openspec/specs/) 规定。
+更早未发布构建也沿用 0.1.0 版本号。迁移应使用新安装及逻辑导出/导入；正式 0.1.0 → 0.2.0 → 0.3.0 → 0.4.0 升级链只接受规范目录。不覆盖已加载的库，也不要为改动布局假设可升级。当前行为由 [OpenSpec](../openspec/specs/) 规定。
 
-0.3.0 增加生产生命周期与运维管理能力，见 [API 参考](api-reference.zh-CN.md)和[生产运行手册](production-runbook.zh-CN.md)。通用 duality view 不在项目范围。
+0.4.0 增加生产生命周期与运维管理能力，见 [API 参考](api-reference.zh-CN.md)和[生产运行手册](production-runbook.zh-CN.md)。通用 duality view 不在项目范围。
+
+0.4.0 中，已校验的复合索引键也可授权规范非 RLS 视图的内建 numeric/boolean/text 投影。匹配比较与单视图 ORDER BY 可使用真实复合 B-tree 路径，同时保留外层谓词/排序及权限/屏障记录。成本模型仍可能选择 Bitmap + Sort；RLS 保持原生屏障回退。此 profile 不新增任意函数、连接、动态路径或通用视图 DML。
