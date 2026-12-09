@@ -1,13 +1,13 @@
-# PG SplitJSON 0.4.0 production runbook
+# PG SplitJSON 0.5.0 production runbook
 
 **English** | [简体中文](production-runbook.zh-CN.md) · [Documentation](README.md)
 
-This runbook targets PostgreSQL 18.6 on Linux x86_64 and `pg_splitjson` 0.4.0. The extension is Apache 2.0 licensed, installed as `pg_splitjson`, and exposes SQL in `splitjson`. Installation, upgrade, layout migration, replication and recovery are installer operations. Keep the extension library and SQL at the exact same version on every process that can access the database.
+This runbook targets PostgreSQL 18.7 on Linux x86_64 and `pg_splitjson` 0.5.0. The extension is Apache 2.0 licensed, installed as `pg_splitjson`, and exposes SQL in `splitjson`. Installation, upgrade, layout migration, replication and recovery are installer operations. Keep the extension library and SQL at the exact same version on every process that can access the database.
 
 ## Preflight and installation
 
-1. Confirm `SELECT version()` is PostgreSQL 18.6 and record `pg_config --version`, ABI, OS, architecture and the extension library path.
-2. Install the same 0.4.0 library and SQL files on the primary, physical standbys, logical subscribers and restore targets. Restart sessions that loaded an older shared library.
+1. Confirm `SELECT version()` is PostgreSQL 18.7 and record `pg_config --version`, ABI, OS, architecture and the extension library path.
+2. Install the same 0.5.0 library and SQL files on the primary, physical standbys, logical subscribers and restore targets. Restart sessions that loaded an older shared library.
 3. Load `pg_splitjson` before planning sessions that use automatic query rewriting (`session_preload_libraries` or `LOAD`); other APIs work through the normal extension SQL entry points.
 4. Create managed relations and path indexes as the extension installer. Grant only the required business view/API privileges with `splitjson.grant_access`; never grant `splitjson_storage`, `splitjson._tables` or private functions.
 5. Run `SELECT splitjson.check_all(true);`, inspect `splitjson.table_stats()`, and establish a baseline for WAL, locks, vacuum and bloat.
@@ -18,7 +18,7 @@ Use `enable_rls`, `set_policy` and `drop_policy` only through their installer AP
 
 ## Upgrades, backup and recovery
 
-Upgrade the supported catalog transactionally with `ALTER EXTENSION pg_splitjson UPDATE TO '0.4.0';`, then run `check_all(true)`. The 0.1.0 → 0.2.0 → 0.3.0 → 0.4.0 path preserves old API OIDs, public row types and raw cold values. Unknown or drifted layouts are rejected. Use whole-database `pg_dump -Fc`/`pg_restore` or physical backups; `pg_dump -t` on a business view does not include private storage dependencies. After restore, PITR, physical promotion or logical takeover, call `reinitialize_table(table,'restore'|'recovery'|'takeover')` before reopening writes. This rotates the epoch and initializes the relation sequence above retained revisions without rewriting cold data. Run `check_all(true)` and compare business-view rows before traffic resumes.
+Upgrade the supported catalog transactionally with `ALTER EXTENSION pg_splitjson UPDATE TO '0.5.0';`, then run `check_all(true)`. The 0.1.0 → 0.2.0 → 0.3.0 → 0.4.0 → 0.5.0 path preserves old API OIDs, public row types and raw cold values. Unknown or drifted layouts are rejected. Use whole-database `pg_dump -Fc`/`pg_restore` or physical backups; `pg_dump -t` on a business view does not include private storage dependencies. After restore, PITR, physical promotion or logical takeover, call `reinitialize_table(table,'restore'|'recovery'|'takeover')` before reopening writes. This rotates the epoch and initializes the relation sequence above retained revisions without rewriting cold data. Run `check_all(true)` and compare business-view rows before traffic resumes.
 
 ## Online layout migration
 
@@ -28,7 +28,7 @@ Upgrade the supported catalog transactionally with `ALTER EXTENSION pg_splitjson
 
 Use `scripts/splitjson-replication.py` with a libpq `service` or passfile reference; do not put passwords in command lines, manifests or reports. `prepare` transfers a manifest and provisions a fresh private storage relation with the same physical name/layout. `start` creates an explicitly named storage publication and subscription; business views and extension catalogs are not published. `status` reports native subscription workers, relation sync state, publisher slot/WAL retention and errors. `stop`/`resume` control the native worker. `takeover` requires a source `fence_writes` barrier, a replicated private marker, the final confirmed LSN, zero active workers, exact logical-row equality and `check_all`; it then rotates the target epoch and enables local hot APIs. The source remains retained and fenced. `detach` cleans only the registered publication, subscription, slot and marker.
 
-RLS and ACLs are deployed explicitly at the subscriber. Native apply preserves the publisher's physical revision and skips split triggers; application roles remain subject to the subscriber's local policies. DDL, path changes, indexes, policies, credentials and roles are never implicitly replicated. Same-layout PG18.6/0.4.0 is required. Cross-layout automatic reassembly, multi-primary writes and publication of business views are unsupported.
+RLS and ACLs are deployed explicitly at the subscriber. Native apply preserves the publisher's physical revision and skips split triggers; application roles remain subject to the subscriber's local policies. DDL, path changes, indexes, policies, credentials and roles are never implicitly replicated. Validation for 0.5.0 used PostgreSQL 18.7 on both endpoints with matching extension versions and layouts; a mixed-minor replication topology was not tested. Cross-layout automatic reassembly, multi-primary writes and publication of business views are unsupported.
 
 ## Routine operations and rollback
 
@@ -36,9 +36,7 @@ Dedicated hot APIs update existing hot scalar/object/array paths without reading
 
 Native view `ON CONFLICT`, arbitrary view-DML translation, non-id partition keys, cross-major physical upgrades, cross-layout logical reassembly, multi-primary operation and general Oracle-style duality views are outside this extension.
 
-## 0.4.0 upgrade and bounded tools
-
-Quiesce access while installing the matching library and SQL on every relevant node. Recycle processes that loaded older code; do not overwrite code that active backends may still execute. Run `ALTER EXTENSION pg_splitjson UPDATE TO '0.4.0';` in a transaction, then `check_all(true)`. The tested 0.3.0 → 0.4.0 upgrade preserves cold v1/v2 bytes, business descriptors, old function OIDs/grants and revision tokens. Grant newly introduced APIs deliberately using `grant_access`; existing grants do not silently expand.
+## Batch updates and bounded tools
 
 `update_rows` makes one atomic multi-ID request, so retry the entire transaction after a retryable conflict. Requests can hold up to 1000 row locks longer than single-ID calls; choose batch sizes using measured tail latency. Use optional expected revisions to detect stale application state. A returned `updated=false` with a token means a visible no-op; a NULL token means missing/hidden. Do not treat advisory routing or nontransactional session counts as proof that a transaction committed.
 
@@ -61,3 +59,13 @@ python3 scripts/splitjson-replication.py detach --source-service publisher_servi
 `recover` reuses registered resource names. A crash between native slot creation and journal confirmation is deliberately ambiguous; normal recovery refuses it until explicit `--adopt-slot`. A recorded slot that disappeared requires rebootstrap. `detach` disables/waits for workers, unlinks the subscription's slot before dropping it, and deletes only journalled/ownership-marked resources; unexpected ownership/activity stops cleanup for review. It is idempotent after partial cleanup, retains source data and its write fence, and does not turn a partial follower into a writable table. A failed exact final comparison leaves the source fenced and the target protected. Before traffic switch, compare full ordered IDs/documents/typed values, final LSN and zero workers; hashes alone are insufficient.
 
 For compound concurrent indexes, declare typed path guards, review each `compound_index_ddl` statement, run the commands outside an enclosing transaction and finish with registration. Partition parents are created with ONLY and attached to concurrently built leaves. Verify `check_all(true)` and actual EXPLAIN plans; default costs can prefer Bitmap + Sort. More indexes increase WAL and suppress HOT even when cold TOAST is reused. Dropping the registered index keeps type guards. Copy compound definitions through `compound_indexes` only after reviewing uniqueness/collations and target data.
+
+## PostgreSQL 18.7 compatibility follow-up
+
+The [PG18.7 report](compatibility-pg18.7-040.md) verifies both a new PG18.7 build and retained PG18.6 data/libraries across clean minor restart. Install both shared libraries and the control/SQL files into the actual PG18.7 prefix; changing the PostgreSQL executable alone does not provision extensions in the new prefix. An existing extension already at 0.4.0 needs no ALTER EXTENSION or layout migration solely for 18.6 → 18.7. Rebuild against the selected PG18.7 pg_config for deployment, use consistent files on all relevant nodes, and verify check_all and business behavior after the operator's maintenance restart. No existing installation or instance was changed by the compatibility tests.
+
+## 0.5.0 batch upsert
+
+After installing the 0.5.0 files and reconnecting sessions that loaded the old library, run the transactional upgrade and full check during a maintenance window. Run `splitjson.grant_access(...,'write')` again for application roles that need `upsert_rows`. [Upgrade instructions](../RELEASE_NOTE.md#upgrade)
+
+Each request accepts up to 1000 distinct IDs and 16 MiB of JSONB text. The API writes in ascending ID order and returns revisions in request order. Any row error rolls back the call. If a client disconnect leaves the commit outcome unknown, verify the business state first. Replaying a committed upsert can write the row again and advance its revision. [API reference](api-reference.md#050-batch-upsert)

@@ -29,3 +29,5 @@ WAL replay peeks at most 4096 changes plus a complete final source transaction, 
 Migration CLI `start`/`advance`/`complete` expose `--memory-bytes` (1024–67108864), `--spill-bytes` (memory threshold–17179869184), `--max-row-bytes` (1024–67108864), `--spool-dir` and `--lease-seconds` (1–3600), with the defaults above. `start --copy-batch-rows` accepts 1–10000 (default 1000). These client settings do not raise the server decoding caps.
 
 All database validation uses `scripts/test-remote.sh` with fresh private clusters on `10.10.10.131`. No existing instance, local PostgreSQL server, other PG minor, ARM, GitHub Actions, tag or push is in scope. Additional identifier/partition-key forms, cross-layout continuous replication and generalized view UPDATE interception are deferred. General duality views remain permanently outside scope.
+
+Supplementary platform verification: after the frozen PG18.6 release gates, the unchanged runtime also passed [PG18.7 full-suite and retained-data minor-upgrade checks](compatibility-pg18.7-040.md). This extends the verified minor-version scope without changing APIs, storage formats or the historical PG18.6 performance evidence.

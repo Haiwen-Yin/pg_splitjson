@@ -1,5 +1,5 @@
 \set ON_ERROR_STOP on
-SELECT ok040((SELECT extversion='0.4.0' FROM pg_extension WHERE extname='pg_splitjson'));
+SELECT ok040((SELECT extversion='0.5.0' FROM pg_extension WHERE extname='pg_splitjson'));
 SELECT splitjson.check_all(true);
 SELECT ok040((SELECT count(*)>=4 FROM splitjson._compound_indexes));
 SELECT ok040(NOT EXISTS(SELECT 1 FROM splitjson._runner_leases));

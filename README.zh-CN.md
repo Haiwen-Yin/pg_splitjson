@@ -1,6 +1,6 @@
 # PostgreSQL Split JSON Storage Extension
 
-**PG SplitJSON · `pg_splitjson` · 0.4.0**
+**PG SplitJSON · `pg_splitjson` · 0.5.0**
 
 [English](README.md) | **简体中文** · [文档目录](docs/README.zh-CN.md) · [项目介绍](docs/introduction.zh-CN.md) · [API 参考](docs/api-reference.zh-CN.md) · [发布说明](RELEASE_NOTE.zh-CN.md)
 
@@ -8,11 +8,13 @@
 
 面向 PostgreSQL 18 的 JSON 高频更新扩展。将声明的热路径存入独立普通列，将其余内容存入可 TOAST 的 `splitjson.cold` 模板；业务通过包含 id、doc 和可选普通业务列的视图读写。**已存在的热路径及对象/数组子树通过专用 API 更新时，不读取或重写冷模板。0.4.0 同时支持固定数组热路径和 SELECT 自动查询改写。**
 
-0.4.0 新增多行原子更新、建议性执行诊断、结构化复合 B-tree 和有界可恢复数据工具。已在 PG18.6/Linux x86_64 验证；见[0.4.0 验证](docs/validation-040.zh-CN.md)和[生产手册](docs/production-runbook.zh-CN.md)。历史 SQL 与 0.1.0–0.3.0 源码包保持不变。`splitjson.cold` 在扩展封装内复用 JSONB 载荷。
+0.5.0 新增原子批量 upsert，按 ID 插入或替换文档。完整套件已在 PostgreSQL 18.7/Linux x86_64 上通过。[验证报告](docs/validation-050.zh-CN.md)
+
+[PG18.7 兼容性验证](docs/compatibility-pg18.7-040.zh-CN.md)还覆盖保留数据的 18.6 → 18.7 重启。新 PG18.7 安装中需包含扩展库/control/SQL；本次验证未改变已有服务器安装。
 
 [等量数据/固定操作数内存实测](docs/memory-benchmark-040.zh-CN.md)比较原生 JSONB 与 SplitJSON 的热更新、非热更新和完整读取。
 
-安装名为 `pg_splitjson`，SQL API 为 `splitjson.*`。PG 保留 schema 的 `pg_` 前缀，因此 API 和内部 schema 分别为 `splitjson`、`splitjson_storage`。版本固定为 **0.4.0**。
+安装名为 `pg_splitjson`，SQL API 为 `splitjson.*`。PG 保留 schema 的 `pg_` 前缀，因此 API 和内部 schema 分别为 `splitjson`、`splitjson_storage`。
 
 ## 设计背景
 
@@ -171,7 +173,7 @@ SELECT splitjson.grant_access('public.events','app_role','write');
 
 ## 编译和验证
 
-发布产物统一存放在 `build_output/<版本>/`。0.4.0 的源码 ZIP 和 SHA-256 文件分别为 `build_output/0.4.0/pg_splitjson-0.4.0.zip`、`build_output/0.4.0/pg_splitjson-0.4.0.zip.sha256`。Git 忽略该生成目录。
+执行 `python3 scripts/package-release.py --version 0.5.0`，在 `build_output/0.5.0/` 下生成源码 ZIP 和 SHA-256 文件。
 
 依赖：PG18 server headers/PGXS、C 编译器、make，以及 PostgreSQL 自带 PL/pgSQL。完整验证还需 PG18 的 `pageinspect`（仅测试使用）。在独立 PG18 安装前缀中执行以下命令；`make install` 会写入所选安装目录：
 
@@ -183,20 +185,18 @@ make PG_CONFIG=/path/to/isolated/pg18/bin/pg_config install
 已授权远端环境的完整自动验证：
 
 ```sh
-./scripts/test-remote.sh
-# 或指定主机、只读复制来源
-./scripts/test-remote.sh root@10.10.10.131 /usr/local/pgsql-18.6
+./scripts/test-remote.sh root@10.10.10.131 /usr/local/pgsql-18.7 full
 ```
 
 脚本复制 PG 到唯一 `/tmp/pg_splitjson-lab.*` 安装前缀，验证安装路径未指向原目录，使用全新 PGDATA、私有 Unix socket 和 `listen_addresses=''`。由已有 `pgsql` OS 用户启动，所有 `pg_ctl` 操作只指向实验 PGDATA；退出时停止实验实例。没有连接、修改或重启已有实例。远端实验目录保留，本地结果在 `.lab/`，不会提交数据库文件或二进制。
 
-测试包括 256 个不同形状文档往返、批量单次写入、原子增量、普通业务列、迁移回滚、权限、并发和快照、索引计划、TOAST 指针及分块复用，以及 `pg_dump/pg_restore` 后全部新增 API。测试脚本和 [验证报告](docs/validation-040.zh-CN.md) 提供具体证据。
+测试覆盖文档往返、批量写入、原子增量、权限、并发、索引计划、TOAST 指针与分块复用、备份恢复，以及 0.4.0 → 0.5.0 升级。[验证报告](docs/validation-050.zh-CN.md)
 
 ## 备份和边界
 
 整库 `pg_dump -Fc` / `pg_restore` 已验证。元数据使用限定关系名保存映射，配置表及命名序列通过 extension config dump 导出，不依赖原数据库 OID。逻辑迁移可通过 `SELECT * FROM view` 写入普通 JSONB/业务列表。
 
-第一版固定标识/文档名称为 id/doc，支持额外业务列，不支持动态修改热路径。禁止直接修改内部表、直接 DROP/RENAME 受管视图或存储表；删除用 `splitjson.drop_table`：
+受管视图固定使用 id/doc，支持额外业务列。调整热路径时迁移到新布局。删除受管关系使用 `splitjson.drop_table`。
 
 ```sql
 -- 在不再需要示例数据时执行；同时删除视图、内部表和映射。
@@ -207,7 +207,7 @@ SELECT splitjson.drop_table('public.events');
 
 PG MVCC 仍生成新 heap tuple；小的内联模板仍随行版本复制。热值自身很大时仍可能产生自己的 TOAST 更新。优化目标是避免重写不变的大冷值；完整 JSON 读取需要重组，普通 UPDATE 也不承诺快速更新。
 
-本项目早期未发布原型名称为 `pgjson`。受支持的 0.1.0 → 0.2.0 → 0.3.0 → 0.4.0 升级链接受正式目录形状；更早原型或已改动布局应新安装并逻辑迁移。不要覆盖已加载的库在线升级；原型数据通过逻辑导出写入新建的 splitjson 受管视图，或用 migrate_table 接入普通 JSONB 表。历史日志保留旧名。
+正式升级脚本提供 0.1.0 → 0.2.0 → 0.3.0 → 0.4.0 → 0.5.0 升级链。早期 `pgjson` 原型或已改动的布局需要新安装并通过逻辑迁移导入。[升级说明](RELEASE_NOTE.zh-CN.md#升级)
 
 需求、决策和实施记录由 [OpenSpec](openspec/) 管理。[数组与查询指南](docs/roadmap.zh-CN.md)说明 0.4.0 已实现的行为与边界。通用 duality view 不属于项目范围。布局变化仍需创建新的受管目标并安排逻辑迁移；类型化业务列支持约束和默认值。
 
@@ -226,5 +226,15 @@ SELECT splitjson.create_compound_index('public.orders','orders_tenant_state',
 ```
 
 `update_rows` 接受至多 1000 个不同 ID，每个 ID 至多 64 个有序 set/increment 操作。按 ID 升序加锁，按请求顺序返回，在锁内检查可选版本，每个变化行只写一次。缺失/RLS 隐藏行返回 `updated=false,revision=NULL`；可见但无变化的行保留令牌。任何冲突或约束错误均回滚整个调用。既有单行布尔 API 仍表示是否找到行。路由解释只读且仅供参考；会话计数按后端/角色隔离、显式开启、回滚不撤销。复合索引保留 PostgreSQL 的成本选择与 RLS 安全屏障。精确 profile、权限和限制见[0.4.0 实施契约](docs/release-contract-040.zh-CN.md)。
+
+## 0.5.0 多行 upsert
+
+```sql
+SELECT * FROM splitjson.upsert_rows('public.orders',
+  '[{"id":2,"doc":{"state":"ready"},"business":{"tenant_id":9}},
+    {"id":1,"doc":{"state":"new"}}]');
+```
+
+请求最多 1000 个不同 ID，JSONB 文本不超过 16 MiB。扩展先检查整批输入，再按 ID 升序执行；结果按输入顺序返回。每项替换完整文档，冲突只按 id。新增行未提供的业务列采用默认值，冲突更新保留未提供的业务列。**一行发生权限、RLS 或约束错误，整批回滚。**通过 `grant_access(...,'write')` 显式授权。详见[0.5.0 开发计划](docs/development-plan-050.zh-CN.md)。
 
 JSONL 导出/导入和副本最终比较均按 ID 流式处理，导入在同一事务内分批执行。WAL 重放将大源事务溢写至有上限的私有文件，目标变化与进度一起提交后再确认。绑定后端的独占租约防止两个运行器同时推进任务。复制 `recover` 恢复已登记的设置，`detach` 仅清理归属资源并保留源写屏障。

@@ -1,8 +1,8 @@
-# PG SplitJSON 0.4.0 API reference
+# PG SplitJSON 0.5.0 API reference
 
 **English** | [简体中文](api-reference.zh-CN.md) · [Documentation](README.md)
 
-These are the business APIs of **PostgreSQL Split JSON Storage Extension (PG SplitJSON) 0.4.0**. Install `pg_splitjson`; use the `splitjson` schema. Signatures follow [the installation SQL](../sql/pg_splitjson--0.4.0.sql).
+These are the business APIs of **PostgreSQL Split JSON Storage Extension (PG SplitJSON) 0.5.0**. Install `pg_splitjson` and use the `splitjson` schema. [Installation SQL](../sql/pg_splitjson--0.5.0.sql)
 
 ## Shared conventions
 
@@ -301,3 +301,18 @@ Session counters default off (`splitjson.track_execution`). Each backend retains
 Compound `p_spec` is declarative: `keys` (1–8), `include` (id/business columns only), `unique=false`. Each key contains `column` or an exact typed `path`; path `kind` defaults to jsonb, with text/numeric/boolean alternatives. `collation` is valid for text/collatable columns; `order` is ASC/DESC; `nulls` is FIRST/LAST. Default ordering follows PostgreSQL; UNIQUE uses native NULLS DISTINCT. The total index attribute limit is 32. Typed paths enforce registered type guards. Partitioned UNIQUE requires id among keys. Ordinary create builds/registers in one transaction; concurrent DDL emits individual statements, with parent creation, concurrent leaves, attachment and registration. Run guards before generating typed concurrent plans. Registration verifies expression trees, collations, direction/NULLS, INCLUDE, uniqueness, default opclasses, validity and relation identity. Protected DDL rejects drift, allows index drop and removes its registration. Dropping an index leaves type guards in place. Manifest copy selects `compound_indexes` explicitly. No arbitrary SQL, partial predicates or GIN profile is accepted.
 
 `import_rows` accepts 0–128 logical rows and at most 8 MiB of server JSONB text. It inserts the batch in one statement; native uniqueness, types and constraints apply. This is an installer API, not an application upsert API. The CLI uses up to 128 rows and a 4 MiB client batch target, keeps all batches and target creation in one transaction, and verifies the same file descriptor/checksum twice. Manifest format remains 2 and imports accept versions 0.3.0/0.4.0. Explicit compound-index copying uses validated specs.
+
+## 0.5.0 batch upsert
+
+The installer grants `upsert_rows` to application roles through `grant_access(...,'write')`. Existing roles need an explicit grant after upgrade.
+
+```sql
+splitjson.upsert_rows(p_table regclass,p_rows jsonb)
+  RETURNS TABLE(request_no integer,id bigint,revision text)
+```
+
+`p_rows` is a JSON array with 0–1000 entries and at most 16 MiB of JSONB text. Each item accepts only an integer bigint `id`, required `doc` and optional object `business`. SQL NULL, duplicate IDs, extra keys and unknown business columns are rejected. JSON null is a valid document.
+
+New IDs insert the full document, with PostgreSQL defaults for omitted business columns. An ID conflict replaces the full document and updates only explicitly supplied business columns; omitted business columns are preserved. Conflicts are arbitrated only on id, and other unique constraints follow PostgreSQL behavior. After all IDs are validated, rows execute in ascending order while results follow input order with `request_no` starting at 1. Any permission, RLS, type or constraint error rolls back the whole batch.
+
+This API reuses the permissions and policies of single-row `upsert_document`, but performs unconditional replacement, accepts no expected revision and is not an idempotent replay protocol. It requires INSERT/UPDATE on view doc, INSERT on id and INSERT/UPDATE on each supplied business column. It does not add native `INSERT ... ON CONFLICT` syntax to business views.

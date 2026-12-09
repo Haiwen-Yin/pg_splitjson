@@ -1,30 +1,33 @@
-# PG SplitJSON 0.4.0 发布说明
+# PG SplitJSON 0.5.0 发布说明
 
 [English](RELEASE_NOTE.md) | **简体中文** · [README](README.zh-CN.md) · [API 参考](docs/api-reference.zh-CN.md)
 
-**PostgreSQL Split JSON Storage Extension（PG SplitJSON）0.4.0** 是面向 PostgreSQL 18.6/Linux x86_64 的源码发行版，采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）。安装名为 `pg_splitjson`，API 位于 `splitjson`。
+PostgreSQL Split JSON Storage Extension（PG SplitJSON）0.5.0 新增原子批量 upsert。本版以源码形式发行，已在 PostgreSQL 18.7/Linux x86_64 上验证，采用 Apache-2.0 许可证。[许可证](LICENSE)
 
-## 变更
+## 批量 upsert
 
-- `update_rows` 对 0–1000 个不重复 ID 执行原子请求，每行包含 1–64 个顺序 set/increment 操作。按 ID 顺序加锁，在锁内检查可选 revision，每个变化行只写一次；过期令牌或约束错误回滚整个请求。
-- 常见热写入直接传递 PostgreSQL 原生参数，保留调用者身份下的新鲜规划、ACL/RLS 及写屏障检查。现有精确热路径继续不读取或赋值 cold，没有引入持久计划/元数据缓存。
-- `explain_update` 不取行写锁、不读 cold 即可诊断热路由。可选后端/角色计数最多保留 128 项，回滚后保留，不能作为提交审计。
-- 结构化复合 B-tree 支持热值/业务键、collation、排序、NULLS 顺序、合适普通列 INCLUDE 及带 guard 的 numeric/boolean 表达式，提供父/叶并发计划、漂移校验、清单与恢复支持。
-- JSONL 导出/导入和最终比较流式处理行并保留精确 JSON 数字；导入批次仍属于一个原子导入。WAL 重放将完整源事务溢写到有界私有文件，将目标写入与进度一起提交，再确认 WAL。绑定后端的租约和带步骤日志的复制设置支持显式恢复及归属资源清理。
-- 修正 pgbench 延迟解析并采用对等索引，替代已撤回的历史百分位。[基准报告](docs/benchmark-040.zh-CN.md)记录具体负载的 WAL 收益、吞吐成本和退化，不宣称普遍提速。
+- `splitjson.upsert_rows(regclass,jsonb)` 每次接受最多 1000 个不同的 bigint ID，序列化后的 JSONB 请求上限为 16 MiB。每项提供完整 `doc`，可附带 `business` 对象。
+- 插入时省略的业务列使用 PostgreSQL 默认值。ID 冲突时替换文档，保留未提供的业务列。
+- 接口按 ID 升序执行，并按输入顺序返回 `request_no`、`id` 和 `revision`。任一行遇到权限、RLS、类型或约束错误，整个调用回滚。
+- 单行与批量 upsert 共用逐行写入逻辑，由 PostgreSQL 按实际调用者身份执行行策略。批量接口使用 ID 作为冲突目标，执行无条件的完整文档写入。[API 参考](docs/api-reference.zh-CN.md#050-批量-upsert)
 
-[固定操作数内存对照](docs/memory-benchmark-040.zh-CN.md)在双方采用相同数据与完成操作数，同时记录热写入 PSS 降低以及非热更新/完整读取内存增加。
+## 升级
 
-## 升级与兼容性
+在维护窗口使用 PostgreSQL 18.7 的 `pg_config` 安装匹配的 0.5.0 文件，重新连接加载过旧共享库的会话，然后执行以下 SQL。
 
-在暂停访问的维护窗口安装匹配的库/SQL，替换加载过旧代码的后端。执行 `ALTER EXTENSION pg_splitjson UPDATE TO '0.4.0';`，然后运行 `SELECT splitjson.check_all(true);`。保留正式 0.1.0 → 0.2.0 → 0.3.0 → 0.4.0 升级链。0.3.0 升级可事务回滚，保留旧 API OID/授权、业务行 descriptor、版本令牌及 cold v1/v2 字节。通过 `grant_access` 显式授予新增 API，既有角色不会自动获得新权限。cold 仍写格式 2，两种格式均可读。
+```sql
+BEGIN;
+ALTER EXTENSION pg_splitjson UPDATE TO '0.5.0';
+SELECT splitjson.check_all(true);
+COMMIT;
+```
 
-快照格式 2 接受 0.3.0/0.4.0 清单；复制复合定义需显式选择 `compound_indexes`。在线布局迁移仍创建新的受管目标，不隐式复制源约束/默认值/ACL 或后续写入。同布局原生逻辑复制要求匹配版本/布局，并显式部署本地安全及 DDL。限制与故障恢复见[运行手册](docs/production-runbook.zh-CN.md)及[实施契约](docs/release-contract-040.zh-CN.md)。
+0.4.0 → 0.5.0 升级测试确认旧 API OID、业务行、revision、cold 值和原始 TOAST 指针均保留。通过 `splitjson.grant_access(...,'write')` 向需要使用新 API 的应用角色授权。[生产运行手册](docs/production-runbook.zh-CN.md)
 
-## 验证与边界
+## 验证
 
-全新私有 PG18.6 实验已通过回归、正式升级、权限/RLS、并发/MVCC、真实索引计划、带索引 cold TOAST 物理复用、dump/restore、快照/WAL 迁移、复制恢复、crash/PITR 及物理提升。[验证报告](docs/validation-040.zh-CN.md)列出实验与证据。测试通过 `scripts/test-remote.sh` 执行，没有连接或修改任何已有 PostgreSQL 实例。
+PostgreSQL 18.7 隔离环境的完整套件已通过，覆盖并发、ACL/RLS、升级、新装与升级目录对比、带索引的 cold TOAST 复用、备份恢复、在线迁移和同布局逻辑复制。文档中已有的 0.4.0 性能和内存数据对应当时的测试负载。[0.5.0 验证报告](docs/validation-050.zh-CN.md)
 
-仅验证 PG18.6/Linux x86_64。原生视图 `ON CONFLICT`、任意透明视图 DML 翻译、非 id 分区键、跨布局持续逻辑重组和多主复制不在范围内；通用 duality view 永久排除。结果大小检查发生在收到一个原生行之后，不能限制 PostgreSQL 为单个 JSON 值的分配。初始快照丢失需重建；仍存活但已过期的运行器需断连/释放后才能替换。对业务视图执行 `pg_dump -t` 不包含私有存储依赖。
+## 源码包
 
-白名单源码包为 `build_output/0.4.0/pg_splitjson-0.4.0.zip`，同目录提供 SHA-256 文件。不含 Git 数据、本地实验、数据库、dump、二进制、缓存或 JSONL 导出。历史安装 SQL、证据和版本包保持不变；未创建 tag、push 或上传 GitHub。
+将 `pg_splitjson-0.5.0.zip` 和 `pg_splitjson-0.5.0.zip.sha256` 作为 GitHub Release 附件上传。ZIP 包含源码、安装与升级 SQL、测试及中英文文档。两个扩展模块均通过 PGXS 编译。[编译说明](README.zh-CN.md#编译和验证)

@@ -23,7 +23,7 @@ data_entries = {
     '_view_write', 'set_field', 'set_fields', 'increment_field', 'delete_field',
     'get_field', 'find_ids', 'row_revision', 'set_fields_if_revision', 'apply_patch',
     'update_rows', 'explain_update', 'session_stats', 'reset_session_stats',
-    'merge_patch', 'upsert_document', 'find_ids_range', 'export_rows', 'export_manifest', 'migration_plan', 'migrate_layout',
+    'merge_patch', 'upsert_document', 'upsert_rows', 'find_ids_range', 'export_rows', 'export_manifest', 'migration_plan', 'migrate_layout',
 }
 admin_entries = {
     'create_table', 'drop_table', 'migrate_table', 'storage_relation', 'check_table',
@@ -81,6 +81,13 @@ if next_parts.exists():
     outputs['pg_splitjson--0.4.0.sql'] = outputs['pg_splitjson--0.3.0.sql'] + '\n' + next_sql
     outputs['pg_splitjson--0.3.0--0.4.0.sql'] = header + \
         "\\echo Use \"ALTER EXTENSION pg_splitjson UPDATE TO '0.4.0'\" to load this file. \\quit\n" + next_sql
+next_parts = root / 'sql' / 'parts-0.5.0'
+if next_parts.exists():
+    next_sql = ''.join(function.sub(entry_function, (next_parts / name).read_text()).rstrip() + '\n' for name in
+                       ('writes.sql','grants.sql'))
+    outputs['pg_splitjson--0.5.0.sql'] = outputs['pg_splitjson--0.4.0.sql'] + '\n' + next_sql
+    outputs['pg_splitjson--0.4.0--0.5.0.sql'] = header + \
+        "\\echo Use \"ALTER EXTENSION pg_splitjson UPDATE TO '0.5.0'\" to load this file. \\quit\n" + next_sql
 for name, content in outputs.items():
     path = root / 'sql' / name
     if args.check:

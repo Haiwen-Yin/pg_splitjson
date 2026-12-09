@@ -10,9 +10,9 @@
 | 简称 | PG SplitJSON |
 | 中文说明名称 | PostgreSQL JSON 分离存储扩展 |
 | 扩展标识 | `pg_splitjson` |
-| 扩展版本 | `0.4.0` |
+| 扩展版本 | `0.5.0` |
 | 许可证 | [Apache License 2.0](../LICENSE)（`Apache-2.0`） |
-| 目标 / 已验证 PostgreSQL | 18 / 18.6 |
+| 目标 / 已验证 PostgreSQL | 18 / 18.7（Linux x86_64） |
 | 公共 API schema | `splitjson` |
 | 内部存储 schema | `splitjson_storage` |
 | 内部 cold 格式版本 | 新写入 `2`；读取 `1`/`2` |
@@ -39,21 +39,21 @@ PG SplitJSON 还提供普通 bigint/JSONB 表的快照数据迁移、热字段�
 
 [设计与场景指南](design-rationale.zh-CN.md)将这一思路对应到商品/SKU、订单、背包和物流场景，并解释路径选择、查询/索引成本和 vacuum 观察。复用冷值改善写入行为，MVCC 和同一行的锁竞争仍然存在。
 
-## 0.4.0 能力
+## 0.5.0 能力
 
 | 方向 | 能力 |
 | --- | --- |
-| 更新 | 单字段更新、每变化行单写的多 ID 原子批次、原子 numeric 增量 |
+| 更新 | 单字段更新、多 ID 原子更新、批量 upsert、原子 numeric 增量 |
 | 业务表 | id/doc 视图、最多 64 个类型化业务列、快照数据迁移 |
 | 数组 | 原生数组操作、热子树和 typed 固定位置槽 |
 | 查询 | 直接读取、JSONB 等值搜索、JSONB/文本/类型化复合索引和精确路径 SELECT 自动改写 |
 | 正确性 | 区分缺失与 JSON null、行锁、视图旧值冲突检测、权限检查 |
-| 验证 | PostgreSQL 18.6 语义、并发、索引计划、冷 TOAST 复用和整库备份恢复 |
+| 验证 | PostgreSQL 18.7 语义、并发、索引计划、冷 TOAST 复用和整库备份恢复 |
 
 ## 适用边界与证据
 
-0.4.0 保留 PostgreSQL 的 heap、MVCC、WAL 和 TOAST 机制，以及调用者感知的 RLS、仅按 id 的 HASH/RANGE 存储、版本令牌、upsert/Patch/Merge Patch、类型化索引/范围辅助、快照数据迁移、在线 WAL 迁移、同布局逻辑复制和恢复代际初始化。现有精确热更新复用 cold TOAST，完整读取仍需重组文档。[验证报告](validation-040.zh-CN.md)记录最终 PG18.6 实验，具体负载测量见[基准报告](benchmark-040.zh-CN.md)。
+0.5.0 使用 PostgreSQL 的 heap、MVCC、WAL 和 TOAST 机制，以及调用者感知的 RLS、仅按 id 的 HASH/RANGE 存储、版本令牌、upsert/Patch/Merge Patch、类型化索引/范围辅助、快照数据迁移、在线 WAL 迁移、同布局逻辑复制和恢复代际初始化。现有精确热更新复用 cold TOAST，完整读取仍需重组文档。验证报告覆盖 PostgreSQL 18.7，基准报告记录 0.4.0 的实测负载。[验证报告](validation-050.zh-CN.md) · [基准报告](benchmark-040.zh-CN.md)
 
 本版支持多级对象路径与固定数组下标、原生操作语义、显式文本 collation 及安全的精确路径查询改写。动态通配、跨布局自动逻辑重组、视图 `ON CONFLICT`、非 id 分区键和通用 duality view 不在范围内。安装示例见 [README](../README.zh-CN.md)，精确签名见 [API 参考](api-reference.zh-CN.md)。
 
-0.4.0 在同一存储模型上增加多 ID 原子更新、建议性诊断、复合 B-tree 和有界可恢复数据工具，保留调用者权限、原生 MVCC 与 cold TOAST 复用。见[实施契约](release-contract-040.zh-CN.md)和[实测验证](validation-040.zh-CN.md)。
+批量 upsert 每次接受最多 1000 个不同 ID，序列化后的 JSONB 上限为 16 MiB。接口按调用者权限执行，任一行失败即回滚整个批次。[发布说明](../RELEASE_NOTE.zh-CN.md)

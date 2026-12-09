@@ -2,6 +2,15 @@
 
 **English** | [简体中文](CHANGELOG.zh-CN.md) · [Documentation](docs/README.md)
 
+## 0.5.0
+
+Source release verified on PostgreSQL 18.7/Linux x86_64.
+
+- Add `splitjson.upsert_rows` for up to 1000 distinct IDs and 16 MiB per request, with full-request validation, ascending ID execution, input-ordered results and transaction-wide rollback.
+- Reuse single-row upsert behavior for full-document conflict replacement, omitted business-column preservation, native typed values, caller privileges and RLS.
+- Explicitly grant the new API through `grant_access(...,'write')`; preserve default-deny ACLs and add a transactional 0.4.0 → 0.5.0 upgrade.
+- The full isolated PostgreSQL 18.7 suite passed. [Validation report](docs/validation-050.md)
+
 ## 0.4.0
 
 Performance measurement and scale release for PostgreSQL 18.6/Linux x86_64.
@@ -12,6 +21,7 @@ Performance measurement and scale release for PostgreSQL 18.6/Linux x86_64.
 - Exact-number streamed JSONL and cutover comparison, atomic batched import, bounded complete-transaction WAL spill, exclusive runner leases and journalled replication recovery/cleanup.
 - Corrected latency parser, equivalent-index repeated 0.3.0/0.4.0 measurements and explicit throughput/WAL trade-offs; historical percentiles remain withdrawn.
 - Transactional 0.3.0 → 0.4.0 upgrade, preserved old API OIDs/ACLs and cold v1/v2 bytes, explicit grants for new APIs, paired docs and remote isolated validation.
+- Supplementary verification of unchanged 0.4.0 on PostgreSQL 18.7: full suite and retained-data 18.6 → 18.7 restart with old libraries; separate compatibility report, original archives/performance evidence preserved.
 
 ## 0.3.0
 

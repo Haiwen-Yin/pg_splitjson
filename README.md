@@ -1,6 +1,6 @@
 # PostgreSQL Split JSON Storage Extension
 
-**PG SplitJSON · `pg_splitjson` · 0.4.0**
+**PG SplitJSON · `pg_splitjson` · 0.5.0**
 
 **English** | [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Project introduction](docs/introduction.md) · [API reference](docs/api-reference.md) · [Release note](RELEASE_NOTE.md)
 
@@ -8,11 +8,13 @@ Licensed under the [Apache License 2.0](LICENSE) (`Apache-2.0`).
 
 A PostgreSQL 18 extension for frequent JSON field updates. Declared hot paths are stored in separate ordinary columns; the remaining content is stored in a TOASTable `splitjson.cold` template. Applications read and write a view containing `id`, `doc` and optional business columns. **Dedicated APIs update existing hot fields and object/array subtrees without reading or rewriting the cold template. Version 0.4.0 also supports fixed array hot paths and automatic SELECT query rewriting.**
 
-0.4.0 adds atomic multi-row updates, advisory execution diagnostics, structured compound B-trees and bounded/recoverable data tools. It is verified on PG18.6/Linux x86_64; see [0.4.0 validation](docs/validation-040.md) and the [production runbook](docs/production-runbook.md). Historical SQL and 0.1.0–0.3.0 archives remain unchanged. `splitjson.cold` reuses JSONB payloads inside an extension envelope.
+Version 0.5.0 adds atomic batch upsert for inserting and replacing documents by ID. The full suite passed on PostgreSQL 18.7/Linux x86_64. [Validation report](docs/validation-050.md)
+
+[PG18.7 compatibility verification](docs/compatibility-pg18.7-040.md) also covers a retained-data 18.6 → 18.7 restart. The new PG18.7 installation must contain the extension libraries/control/SQL; this verification leaves existing server installations unchanged.
 
 Equal-data/fixed-operation [memory measurements](docs/memory-benchmark-040.md) compare native JSONB and SplitJSON across hot updates, cold updates and full reads.
 
-The installation name is `pg_splitjson`; SQL APIs use `splitjson.*`. PostgreSQL reserves the `pg_` schema prefix, so the public and private schemas are `splitjson` and `splitjson_storage`. The extension version is **0.4.0**.
+The installation name is `pg_splitjson`; SQL APIs use `splitjson.*`. PostgreSQL reserves the `pg_` schema prefix, so the public and private schemas are `splitjson` and `splitjson_storage`.
 
 ## Design background
 
@@ -171,7 +173,7 @@ A “storage index” means the hot-path layout declaration. `create_path_index`
 
 ## Build and validation
 
-Release artifacts are stored in `build_output/<version>/`. For 0.4.0, the source ZIP and its SHA-256 file are `build_output/0.4.0/pg_splitjson-0.4.0.zip` and `build_output/0.4.0/pg_splitjson-0.4.0.zip.sha256`. Git ignores this generated output directory.
+Run `python3 scripts/package-release.py --version 0.5.0` to create the source ZIP and SHA-256 file under `build_output/0.5.0/`.
 
 Requirements: PG18 server headers/PGXS, a C compiler, make, and PostgreSQL's PL/pgSQL. Full validation also needs PG18 `pageinspect` for tests. Use an isolated PG18 installation prefix for these commands; `make install` writes to the selected installation:
 
@@ -183,20 +185,18 @@ make PG_CONFIG=/path/to/isolated/pg18/bin/pg_config install
 Full automated validation on the authorized remote environment:
 
 ```sh
-./scripts/test-remote.sh
-# Or specify the host and read-only toolchain copy source.
-./scripts/test-remote.sh root@10.10.10.131 /usr/local/pgsql-18.6
+./scripts/test-remote.sh root@10.10.10.131 /usr/local/pgsql-18.7 full
 ```
 
 The script copies PostgreSQL to a unique `/tmp/pg_splitjson-lab.*` installation, verifies that installation paths do not point to the original prefix, and uses fresh PGDATA, a private Unix socket and `listen_addresses=''`. It starts the lab as the existing `pgsql` OS user; every `pg_ctl` operation targets only the lab PGDATA. It stops the lab on exit without connecting to, modifying or restarting an existing instance. Remote lab directories are retained and local results are under `.lab/`; database files and binaries are not committed.
 
-Validation covers 256 document shapes, one-write batches, atomic increments, business columns, migration rollback, permissions, concurrency and snapshots, index plans, TOAST pointer/chunk reuse, and all new APIs after `pg_dump/pg_restore`. See the test scripts and [validation report](docs/validation-040.md) for evidence.
+Validation covers document round trips, batch writes, atomic increments, permissions, concurrency, index plans, TOAST pointer and chunk reuse, backup and recovery, and the 0.4.0 → 0.5.0 upgrade. [Validation report](docs/validation-050.md)
 
 ## Backup and limitations
 
 Whole-database `pg_dump -Fc` / `pg_restore` has been verified. Metadata records qualified relation names; extension configuration tables and the naming sequence are dumped without depending on original database OIDs. For snapshot portability use `scripts/splitjson-portability.py`; for online layout changes use `scripts/splitjson-migrate.py`; for same-layout replication use `scripts/splitjson-replication.py`.
 
-Version 0.4.0 uses fixed id/doc names and supports additional business columns. Hot paths cannot be changed dynamically. Do not modify internal tables or directly DROP/RENAME managed views or storage tables. Use `splitjson.drop_table`:
+Managed views use fixed id/doc names and support additional business columns. To change hot paths, migrate to a new layout. Use `splitjson.drop_table` to remove a managed relation.
 
 ```sql
 -- Run when the example data is no longer needed; remove view, storage and metadata.
@@ -207,7 +207,7 @@ Native view `ON CONFLICT`, arbitrary view-DML translation, cross-layout logical 
 
 PostgreSQL MVCC still creates a new heap tuple. Small inline templates are copied with each row version, and large hot values may generate their own TOAST writes. The optimization avoids rewriting a large unchanged cold value; reading a complete JSON document requires reassembly, and ordinary UPDATE does not guarantee a fast update.
 
-The early unpublished prototype was named `pgjson`. The supported 0.1.0 → 0.2.0 → 0.3.0 → 0.4.0 upgrade chain accepts the formal catalog shapes; earlier prototypes or altered layouts must use a fresh installation and logical migration. Do not overwrite a loaded library for an online upgrade. Logically export prototype data into newly created SplitJSON views, or use `migrate_table` for an ordinary JSONB table. Historical logs retain the old name.
+The official upgrade scripts provide the 0.1.0 → 0.2.0 → 0.3.0 → 0.4.0 → 0.5.0 chain. Earlier `pgjson` prototypes or altered layouts require a fresh installation and logical migration. [Upgrade instructions](RELEASE_NOTE.md#upgrade)
 
 [OpenSpec](openspec/) records requirements, decisions and implementation work. The [arrays and query guide](docs/roadmap.md) describes implemented 0.4.0 behavior and remaining boundaries. General duality views are outside the project's scope. A changed layout still requires a new managed target and a planned logical migration; constraints and defaults are available for typed business columns.
 
@@ -226,5 +226,15 @@ SELECT splitjson.create_compound_index('public.orders','orders_tenant_state',
 ```
 
 `update_rows` accepts up to 1000 distinct IDs and 64 ordered set/increment operations per ID. It locks in ID order, returns request order, checks optional revisions under the lock and writes each changed row once. Missing/RLS-hidden rows return `updated=false,revision=NULL`; a visible unchanged row retains its token. Any conflict or constraint error rolls back the entire call. Existing single-row Boolean APIs keep their row-found result contract. Route explanations are read-only and advisory; session counters are opt-in backend/role diagnostics and survive rollback. Compound plans retain PostgreSQL's cost-based choices and RLS security barriers. See the [0.4.0 implementation contract](docs/release-contract-040.md) for exact profiles, permissions and limits.
+
+## 0.5.0 Multi-row upsert
+
+```sql
+SELECT * FROM splitjson.upsert_rows('public.orders',
+  '[{"id":2,"doc":{"state":"ready"},"business":{"tenant_id":9}},
+    {"id":1,"doc":{"state":"new"}}]');
+```
+
+Requests accept up to 1000 distinct IDs and 16 MiB of JSONB text. The extension validates the complete batch, processes rows by ascending ID and returns results in input order. Each item replaces the full document, with conflicts arbitrated only on id. Inserts use defaults for omitted business columns; conflict updates preserve omitted columns. **A permission, RLS or constraint error on any row rolls back the entire batch.** Grant access explicitly through `grant_access(...,'write')`. See the [0.5.0 development plan](docs/development-plan-050.md).
 
 JSONL export/import and final replica comparison now stream ordered rows; imports batch within one transaction. WAL replay spills large source transactions to private bounded files and commits progress with target changes before acknowledgement. Exclusive backend-bound leases prevent two runners from advancing a task. Replication `recover` resumes journalled setup; `detach` cleans only owned resources and leaves the source fence unchanged.

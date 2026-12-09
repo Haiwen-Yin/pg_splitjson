@@ -29,3 +29,5 @@ WAL 重放每次 peek 至多 4096 条变化加末尾完整源事务，从独立�
 迁移 CLI `start`/`advance`/`complete` 提供 `--memory-bytes`（1024–67108864）、`--spill-bytes`（内存阈值–17179869184）、`--max-row-bytes`（1024–67108864）、`--spool-dir` 和 `--lease-seconds`（1–3600），默认值如上。`start --copy-batch-rows` 接受 1–10000（默认 1000）。这些客户端配置不提高服务器解码上限。
 
 全部数据库验证通过 `scripts/test-remote.sh` 在 `10.10.10.131` 新建私有集群完成。不涉及已有实例、本机 PostgreSQL、其他 PG 小版本、ARM、GitHub Actions、tag 或 push。其他标识/分区键、跨布局持续复制和通用视图 UPDATE 拦截留待后续。通用 duality view 永久排除。
+
+补充平台验证：冻结 PG18.6 发行门禁之后，未改变的运行代码也通过 [PG18.7 完整套件及保留数据小版本升级检查](compatibility-pg18.7-040.zh-CN.md)。这扩展已验证小版本范围，不改变 API、存储格式或历史 PG18.6 性能证据。

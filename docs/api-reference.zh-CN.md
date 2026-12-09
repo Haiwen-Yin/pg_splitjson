@@ -1,8 +1,8 @@
-# PG SplitJSON 0.4.0 API 参考
+# PG SplitJSON 0.5.0 API 参考
 
 [English](api-reference.md) | **简体中文** · [文档目录](README.zh-CN.md)
 
-本文列出 **PostgreSQL Split JSON Storage Extension（PG SplitJSON）0.4.0** 的业务 API。安装 `pg_splitjson`，使用 `splitjson` schema。签名以[安装 SQL](../sql/pg_splitjson--0.4.0.sql)为依据。
+本文列出 **PostgreSQL Split JSON Storage Extension（PG SplitJSON）0.5.0** 的业务 API。安装 `pg_splitjson`，使用 `splitjson` schema。[安装 SQL](../sql/pg_splitjson--0.5.0.sql)
 
 ## 通用约定
 
@@ -301,3 +301,18 @@ splitjson.import_rows(p_table regclass,p_rows jsonb) RETURNS bigint
 复合 `p_spec` 为声明式规格：`keys`（1–8 项）、`include`（仅 id/业务列）、`unique=false`。每个键含 `column` 或精确类型化 `path`；路径 `kind` 默认为 jsonb，也可选 text/numeric/boolean。`collation` 仅适用于 text/可排序业务列；`order` 为 ASC/DESC；`nulls` 为 FIRST/LAST。默认排序遵循 PostgreSQL；UNIQUE 使用原生 NULLS DISTINCT。总索引属性上限 32。类型化路径有登记的类型 guard。分区 UNIQUE 必须包含 id 键。普通创建在一个事务内建索引并登记；并发 DDL 输出单条语句，包括父索引、并发叶索引、挂接和登记。生成类型化并发计划前先声明 guard。登记核验表达式树、collation、方向/NULLS、INCLUDE、唯一性、默认 opclass、有效性和关系身份。受保护 DDL 拒绝漂移，允许删索引并删除登记；删除索引保留类型 guard。manifest 显式选择 `compound_indexes`。不接受任意 SQL、部分谓词或 GIN profile。
 
 `import_rows` 接受 0–128 个逻辑行、至多 8 MiB 服务器 JSONB 文本，以单条语句插入批次，遵循原生唯一性、类型和约束。它是安装者 API，不是应用 upsert API。CLI 每批至多 128 行、客户端目标 4 MiB，全部批次及目标创建处于同一事务，并对同一文件描述符/checksum 校验两次。manifest 格式保持 2，接受 0.3.0/0.4.0 输入。显式复制复合索引使用经过校验的规格。
+
+## 0.5.0 批量 upsert
+
+安装者通过 `grant_access(...,'write')` 向应用角色授予 `upsert_rows` 执行权限。升级后需要为现有角色显式授权。
+
+```sql
+splitjson.upsert_rows(p_table regclass,p_rows jsonb)
+  RETURNS TABLE(request_no integer,id bigint,revision text)
+```
+
+`p_rows` 是 0–1000 项 JSON 数组，总 JSONB 文本不超过 16 MiB。每项只接受整数 bigint `id`、必需的 `doc` 和可选对象 `business`。拒绝 SQL NULL、重复 id、额外键和无效业务列。JSON null 是合法文档值。
+
+新行插入完整文档，省略业务列遵从 PostgreSQL 默认值。已有 id 冲突时替换完整文档，只更新显式提供的业务列；其他业务列保留。冲突仲裁键固定为 id，其他唯一约束按 PostgreSQL 规则执行。全部 ID 验证后按升序执行，结果仍按输入顺序返回，request_no 从 1 开始。任一行遇到权限、RLS、类型或约束错误，整批回滚。
+
+此入口复用单行 `upsert_document` 的权限和策略语义，但属于无条件替换，不带 expected revision，也不是幂等重放接口。需要视图 doc INSERT/UPDATE、id INSERT，以及每个显式业务列的 INSERT/UPDATE 权限。它不提供业务视图上的原生 `INSERT ... ON CONFLICT` 语法。

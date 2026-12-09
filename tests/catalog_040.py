@@ -45,7 +45,7 @@ queries={
 with Connection() as admin:
     admin.execute('CREATE DATABASE fresh_catalog_040')
 with Connection('dbname=fresh_catalog_040') as fresh,Connection('dbname=upgrade_040') as upgraded:
-    fresh.execute('CREATE EXTENSION pg_splitjson')
+    fresh.execute("CREATE EXTENSION pg_splitjson VERSION '0.4.0'")
     # Exclude only the application grant deliberately made by upgrade_040.
     for name,sql in queries.items():
         a=fresh.execute(sql);b=upgraded.execute(sql)

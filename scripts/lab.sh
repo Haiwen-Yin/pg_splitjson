@@ -4,7 +4,7 @@ set -Eeuo pipefail
 source_root=$(cd "$(dirname "$0")/.." && pwd)
 pg_source=${1:-/usr/local/pgsql-18.6}
 profile=${PG_SPLITJSON_LAB_PROFILE:-full}
-[[ "$profile" =~ ^(full|security-gate|wal-gate|capabilities|online|replication|benchmark|scale|benchmark-030|memory)$ ]]
+[[ "$profile" =~ ^(full|security-gate|wal-gate|capabilities|online|replication|benchmark|scale|benchmark-030|memory|minor-upgrade|upsert)$ ]]
 lab=${PG_SPLITJSON_LAB_ROOT:-$(mktemp -d /tmp/pg_splitjson-lab.XXXXXX)}
 if [[ $(id -u) = 0 ]]; then
     run_as=${PG_SPLITJSON_RUN_AS:-pgsql}
@@ -84,6 +84,11 @@ run_pg "$pgbin/pg_ctl" -D "$lab/data" \
     >"$lab/results/startup.log" 2>&1
 export PGHOST="$lab/runtime/socket" PGPORT="$port" PGUSER="$run_as" PGDATABASE=postgres
 run_as_env=(PG_SPLITJSON_RUN_AS="$run_as" PG_SPLITJSON_LAB_ROOT="$lab" PG_SPLITJSON_LAB_BIN="$pgbin" PG_SPLITJSON_LAB_DATA="$lab/data")
+if [[ "$profile" = minor-upgrade ]]; then
+    env "${run_as_env[@]}" bash "$lab/source/tests/minor_upgrade_040.sh" "${PG_SPLITJSON_LAB_NEXT_SOURCE:?target PG installation is required}" >"$lab/results/minor-upgrade.log" 2>&1
+    printf '%s\n' 'PostgreSQL minor-upgrade compatibility checks passed.'
+    exit 0
+fi
 if [[ "$profile" = replication || "$profile" = full ]]; then
     mkdir "$lab/subscriber-data" "$lab/runtime/subscriber-socket"
     if [[ $(id -u) = 0 ]]; then chown -R "$run_as" "$lab/subscriber-data" "$lab/runtime/subscriber-socket"; fi
@@ -116,6 +121,19 @@ fi
 if [[ "$profile" = memory ]]; then
     run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/memory_benchmark_040.py" >"$lab/results/memory-benchmark.log" 2>&1
     printf '%s\n' 'Fixed-count memory checks passed.'
+    exit 0
+fi
+run_upsert050() {
+    run_pg env "${run_as_env[@]}" "$pgbin/createdb" upsert_050
+    run_pg env "${run_as_env[@]}" PGDATABASE=upsert_050 "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/upsert_050.sql" >"$lab/results/upsert_050.log" 2>&1
+    run_pg env "${run_as_env[@]}" PGDATABASE=upsert_050 PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/upsert_050_concurrency.py" >"$lab/results/upsert_050_concurrency.log" 2>&1
+    run_pg env "${run_as_env[@]}" "$pgbin/createdb" upgrade_050
+    run_pg env "${run_as_env[@]}" PGDATABASE=upgrade_050 "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/upgrade_050.sql" >"$lab/results/upgrade_050.log" 2>&1
+    run_pg env "${run_as_env[@]}" PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/catalog_050.py" >"$lab/results/catalog_050.log" 2>&1
+}
+if [[ "$profile" = upsert ]]; then
+    run_upsert050
+    printf '%s\n' '0.5.0 multi-row upsert checks passed.'
     exit 0
 fi
 if [[ "$profile" = benchmark || "$profile" = benchmark-030 ]]; then
@@ -193,6 +211,7 @@ run_pg env "${run_as_env[@]}" PGDATABASE=online_040 PG_SPLITJSON_LIBPQ="$lab/pgs
 run_pg env "${run_as_env[@]}" "$pgbin/createdb" replication_040
 run_pg env "${run_as_env[@]}" PGDATABASE=replication_040 PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/replication_030.py" >"$lab/results/replication_030.log" 2>&1
 run_pg env "${run_as_env[@]}" PGDATABASE=replication_040 PG_SPLITJSON_LIBPQ="$lab/pgsql/lib/libpq.so" python3 "$lab/source/tests/replication_040.py" >"$lab/results/replication_040.log" 2>&1
+run_upsert050
 run_pg env "${run_as_env[@]}" "$pgbin/createdb" security_gate
 run_pg env "${run_as_env[@]}" PGDATABASE=security_gate "$pgbin/psql" -X -v ON_ERROR_STOP=1 -f "$lab/source/tests/security_gate.sql" >"$lab/results/security_gate.log" 2>&1
 run_pg env "${run_as_env[@]}" "$pgbin/createdb" wal_gate
